@@ -6,10 +6,7 @@
 <svelte:head><title>Sign in · CloudWiki Admin</title></svelte:head>
 <main class="login-shell">
 	<section class="card login-card">
-		<header class="brand-row">
-			<h1>CloudWiki</h1>
-			<span class="environment">Production</span>
-		</header>
+		<h1>CloudWiki</h1>
 
 		{#if data.ssoTarget}
 			<p class="context">Continue to <strong>{data.ssoTarget}</strong></p>
@@ -46,19 +43,9 @@
 		width: min(100%, 30rem);
 		padding: 2.75rem;
 	}
-	.brand-row {
-		display: flex;
-		align-items: baseline;
-		justify-content: space-between;
-		gap: .75rem;
-		margin-bottom: .5rem;
-	}
-	.brand-row h1 {
+	h1 {
 		font-size: 2.15rem;
-	}
-	.environment {
-		color: var(--muted);
-		font-size: .95rem;
+		margin-bottom: .5rem;
 	}
 	.context {
 		margin: 0 0 1.35rem;
