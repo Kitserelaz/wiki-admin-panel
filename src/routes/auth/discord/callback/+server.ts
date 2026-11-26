@@ -1,6 +1,6 @@
 import { error, redirect } from '@sveltejs/kit';
 import { configuration, cookieOptions, signIn, stateCookie, validState } from '#lib/server/auth.ts';
-import { returnToCookie, validReturnTo } from '#lib/server/sso.ts';
+import { consumeStateReturnTo, validReturnTo } from '#lib/server/sso.ts';
 import type { RequestHandler } from './$types';
 
 export const GET: RequestHandler = async ({ cookies, url, fetch }) => {
@@ -41,7 +41,6 @@ export const GET: RequestHandler = async ({ cookies, url, fetch }) => {
 	}
 	if (!config.allowedIds.has(user.id)) error(403, 'Your Discord account is not authorized to access this panel.');
 	signIn(cookies, { id: user.id, username: user.username });
-	const returnTo = cookies.get(returnToCookie);
-	cookies.delete(returnToCookie, cookieOptions());
+	const returnTo = consumeStateReturnTo(url.searchParams.get('state'));
 	redirect(303, validReturnTo(returnTo) ? returnTo : '/');
 };

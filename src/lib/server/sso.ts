@@ -27,12 +27,12 @@ type AccessTokenEntry = {
 
 const authCodeLifetimeMs = 5 * 60 * 1000;
 const accessTokenLifetimeMs = 60 * 60 * 1000;
+const returnToLifetimeMs = 10 * 60 * 1000;
 
 const authorizationCodes = new Map<string, AuthorizationCodeEntry>();
 const accessTokens = new Map<string, AccessTokenEntry>();
 const ssoAuthorizedUsers = new Set<string>();
-
-export const returnToCookie = env.NODE_ENV === 'production' ? '__Host-cloudwiki_return_to' : 'cloudwiki_return_to';
+const pendingReturnTo = new Map<string, { target: string; expires: number }>();
 
 function sha256(value: string): Buffer {
 	return createHash('sha256').update(value).digest();
@@ -107,6 +107,9 @@ function pruneExpired() {
 	}
 	for (const [token, entry] of accessTokens) {
 		if (entry.expires <= now) accessTokens.delete(token);
+	}
+	for (const [state, entry] of pendingReturnTo) {
+		if (entry.expires <= now) pendingReturnTo.delete(state);
 	}
 }
 
@@ -202,7 +205,29 @@ export function verifyAccessToken(authHeader: string | null): AccessTokenEntry |
 export function validReturnTo(target: string | null | undefined): target is string {
 	if (!target || !target.startsWith('/sso/authorize')) return false;
 	if (target.startsWith('//') || target.includes('\\')) return false;
-	return true;
+	try {
+		const parsed = new URL(target, 'https://localhost');
+		if (parsed.origin !== 'https://localhost' || parsed.pathname !== '/sso/authorize') return false;
+		return validateClient(parsed.searchParams.get('client_id'), parsed.searchParams.get('redirect_uri')) !== null;
+	} catch {
+		return false;
+	}
+}
+
+export function saveStateReturnTo(state: string, target: string | null | undefined): void {
+	pruneExpired();
+	if (!validReturnTo(target)) return;
+	pendingReturnTo.set(state, { target, expires: Date.now() + returnToLifetimeMs });
+}
+
+export function consumeStateReturnTo(state: string | null): string | null {
+	pruneExpired();
+	if (!state) return null;
+	const entry = pendingReturnTo.get(state);
+	if (!entry) return null;
+	pendingReturnTo.delete(state);
+	if (entry.expires <= Date.now() || !validReturnTo(entry.target)) return null;
+	return entry.target;
 }
 
 export function openIdConfiguration(origin: string) {

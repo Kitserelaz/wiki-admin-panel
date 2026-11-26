@@ -7,7 +7,7 @@
 <main>
 	<h1>CloudWiki</h1>
 	{#if data.configured}
-		<a href="/auth/discord">Sign in with Discord</a>
+		<a href={data.returnTo ? `/auth/discord?returnTo=${encodeURIComponent(data.returnTo)}` : '/auth/discord'}>Sign in with Discord</a>
 	{:else}
 		<p role="status">Discord sign-in is awaiting operator configuration.</p>
 	{/if}

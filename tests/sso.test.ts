@@ -20,6 +20,7 @@ const authorize = await import('../src/routes/sso/authorize/+server');
 const token = await import('../src/routes/sso/token/+server');
 const userinfo = await import('../src/routes/sso/userinfo/+server');
 const discovery = await import('../src/routes/sso/.well-known/openid-configuration/+server');
+const discordLogin = await import('../src/routes/auth/discord/+server');
 const callback = await import('../src/routes/auth/discord/callback/+server');
 const logout = await import('../src/routes/auth/logout/+server');
 const loginPage = await import('../src/routes/login/+page.server');
@@ -85,7 +86,7 @@ describe('SSO OAuth2 provider', () => {
 		}
 	});
 
-	test('redirects unauthenticated user to /login and sets return_to cookie', () => {
+	test('redirects unauthenticated user to /login with returnTo query param', () => {
 		const jar = cookies();
 		const authUrl = 'https://admin.cloudwiki.us/sso/authorize?client_id=grafana&redirect_uri=https%3A%2F%2Fgrafana.cloudwiki.us%2Flogin%2Fgeneric_oauth&response_type=code&state=xyz';
 		try {
@@ -93,18 +94,27 @@ describe('SSO OAuth2 provider', () => {
 			throw new Error('Expected redirect');
 		} catch (result: any) {
 			expect(result.status).toBe(303);
-			expect(result.location).toBe('/login');
-			expect(jar.get(sso.returnToCookie)).toBe('/sso/authorize?client_id=grafana&redirect_uri=https%3A%2F%2Fgrafana.cloudwiki.us%2Flogin%2Fgeneric_oauth&response_type=code&state=xyz');
+			expect(result.location).toBe(
+				`/login?returnTo=${encodeURIComponent('/sso/authorize?client_id=grafana&redirect_uri=https%3A%2F%2Fgrafana.cloudwiki.us%2Flogin%2Fgeneric_oauth&response_type=code&state=xyz')}`
+			);
 		}
 	});
 
-	test('Discord callback redirects back to return_to URL when present', async () => {
+	test('Discord login + callback redirects back to whitelisted returnTo keyed by state', async () => {
 		const jar = cookies();
-		const state = auth.nonce();
 		const returnTarget = '/sso/authorize?client_id=grafana&redirect_uri=https%3A%2F%2Fgrafana.cloudwiki.us%2Flogin%2Fgeneric_oauth&response_type=code&state=xyz';
-		jar.set(auth.stateCookie, state, { path: '/' });
-		jar.set(sso.returnToCookie, returnTarget, { path: '/' });
 
+		try {
+			discordLogin.GET({
+				cookies: jar,
+				url: new URL(`https://admin.cloudwiki.us/auth/discord?returnTo=${encodeURIComponent(returnTarget)}`)
+			} as any);
+			throw new Error('Expected Discord redirect');
+		} catch (result: any) {
+			expect(result.status).toBe(302);
+		}
+
+		const state = jar.get(auth.stateCookie)!;
 		const fetch = async (url: string) =>
 			Response.json(url.endsWith('/token') ? { access_token: 'test-token' } : { id: env.CLIENT_ID, username: 'operator' });
 
@@ -118,13 +128,24 @@ describe('SSO OAuth2 provider', () => {
 		} catch (result: any) {
 			expect(result.status).toBe(303);
 			expect(result.location).toBe(returnTarget);
-			expect(jar.get(sso.returnToCookie)).toBeUndefined();
 		}
 	});
 
-	test('validReturnTo rejects open redirect attempts', () => {
-		expect(sso.validReturnTo('/sso/authorize?client_id=grafana')).toBe(true);
-		for (const bad of [null, '', '/', '//evil.com', '/sso/authorize\\@evil.com', 'https://evil.com']) {
+	test('validReturnTo only accepts whitelisted client_id and redirect_uri', () => {
+		expect(
+			sso.validReturnTo('/sso/authorize?client_id=grafana&redirect_uri=https%3A%2F%2Fgrafana.cloudwiki.us%2Flogin%2Fgeneric_oauth&response_type=code&state=xyz')
+		).toBe(true);
+		for (const bad of [
+			null,
+			'',
+			'/',
+			'//evil.com',
+			'/sso/authorize\\@evil.com',
+			'https://evil.com',
+			'/sso/authorize?client_id=grafana',
+			'/sso/authorize?client_id=unknown&redirect_uri=https%3A%2F%2Fgrafana.cloudwiki.us%2Flogin%2Fgeneric_oauth',
+			'/sso/authorize?client_id=grafana&redirect_uri=https%3A%2F%2Fevil.com%2Fcb'
+		]) {
 			expect(sso.validReturnTo(bad)).toBe(false);
 		}
 	});
@@ -304,15 +325,11 @@ describe('SSO OAuth2 provider', () => {
 		}
 	});
 
-	test('/login?source=grafana clears stale return_to cookie', () => {
-		const jar = cookies();
-		jar.set(sso.returnToCookie, '/sso/authorize?client_id=grafana', { path: '/' });
+	test('/login ignores unwhitelisted returnTo query param', () => {
 		const data = loginPage.load({
-			cookies: jar,
 			locals: { operator: null },
-			url: new URL('https://admin.cloudwiki.us/login?source=grafana')
+			url: new URL('https://admin.cloudwiki.us/login?returnTo=https%3A%2F%2Fevil.com')
 		} as any);
-		expect(data).toEqual({ configured: true });
-		expect(jar.get(sso.returnToCookie)).toBeUndefined();
+		expect(data).toEqual({ configured: true, returnTo: null });
 	});
 });

@@ -1,8 +1,6 @@
 import { error, redirect } from '@sveltejs/kit';
-import { cookieOptions } from '#lib/server/auth.ts';
 import {
 	createAuthorizationCode,
-	returnToCookie,
 	ssoConfiguration,
 	validateClient
 } from '#lib/server/sso.ts';
@@ -44,11 +42,8 @@ export const GET: RequestHandler = ({ cookies, locals, url }) => {
 	}
 
 	if (!locals.operator) {
-		cookies.set(returnToCookie, `${url.pathname}${url.search}`, {
-			...cookieOptions(),
-			maxAge: 600
-		});
-		redirect(303, '/login');
+		const returnTo = encodeURIComponent(`${url.pathname}${url.search}`);
+		redirect(303, `/login?returnTo=${returnTo}`);
 	}
 
 	const scope = url.searchParams.get('scope')?.trim() || 'openid profile email';
