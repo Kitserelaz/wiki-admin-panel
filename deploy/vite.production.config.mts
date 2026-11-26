@@ -7,6 +7,7 @@ export default {
 	root: source,
 	plugins: [sveltekit({
 		compilerOptions: { runes: ({ filename }: { filename: string }) => filename.split(/[/\\]/).includes('node_modules') ? undefined : true },
-		adapter: adapter({ out: output })
+		adapter: adapter({ out: output }),
+		csrf: { trustedOrigins: ['*'] }
 	})]
 };
