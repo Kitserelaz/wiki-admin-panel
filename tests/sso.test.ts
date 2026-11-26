@@ -330,6 +330,6 @@ describe('SSO OAuth2 provider', () => {
 			locals: { operator: null },
 			url: new URL('https://admin.cloudwiki.us/login?returnTo=https%3A%2F%2Fevil.com')
 		} as any);
-		expect(data).toEqual({ configured: true, returnTo: null });
+		expect(data).toEqual({ configured: true, returnTo: null, ssoTarget: null });
 	});
 });

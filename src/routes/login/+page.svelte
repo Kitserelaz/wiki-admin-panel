@@ -4,19 +4,90 @@
 </script>
 
 <svelte:head><title>Sign in · CloudWiki Admin</title></svelte:head>
-<main>
-	<h1>CloudWiki</h1>
-	{#if data.configured}
-		<a href={data.returnTo ? `/auth/discord?returnTo=${encodeURIComponent(data.returnTo)}` : '/auth/discord'}>Sign in with Discord</a>
-	{:else}
-		<p role="status">Discord sign-in is awaiting operator configuration.</p>
-	{/if}
+<main class="login-shell">
+	<section class="card login-card">
+		<header class="brand-row">
+			<h1>CloudWiki</h1>
+			<span class="environment">Production</span>
+		</header>
+
+		{#if data.ssoTarget}
+			<p class="context">Continue to <strong>{data.ssoTarget}</strong></p>
+		{:else}
+			<p class="context">Admin Panel</p>
+		{/if}
+
+		<p class="description">Operator access is restricted to allowlisted Discord accounts.</p>
+
+		{#if data.configured}
+			<a
+				class="discord-btn"
+				href={data.returnTo ? `/auth/discord?returnTo=${encodeURIComponent(data.returnTo)}` : '/auth/discord'}
+			>
+				<svg width="18" height="14" viewBox="0 0 127.14 96.36" fill="currentColor" aria-hidden="true">
+					<path d="M107.7,8.07A105.15,105.15,0,0,0,81.47,0a72.06,72.06,0,0,0-3.36,6.83A97.68,97.68,0,0,0,49,6.83,72.37,72.37,0,0,0,45.64,0,105.89,105.89,0,0,0,19.39,8.09C2.79,32.65-1.71,56.6.54,80.21h0A105.73,105.73,0,0,0,32.71,96.36,77.7,77.7,0,0,0,39.6,85.25a68.42,68.42,0,0,1-10.85-5.18c.91-.66,1.8-1.34,2.66-2a75.57,75.57,0,0,0,64.32,0c.87.71,1.76,1.39,2.66,2a68.68,68.68,0,0,1-10.87,5.19,77,77,0,0,0,6.89,11.1A105.25,105.25,0,0,0,126.6,80.22h0C129.24,52.84,122.09,29.11,107.7,8.07ZM42.45,65.69C36.18,65.69,31,60,31,53s5-12.74,11.43-12.74S54,46,53.89,53,48.84,65.69,42.45,65.69Zm42.24,0C78.41,65.69,73.25,60,73.25,53s5-12.74,11.44-12.74S96.23,46,96.12,53,91.08,65.69,84.69,65.69Z" />
+				</svg>
+				<span>Sign in with Discord</span>
+			</a>
+		{:else}
+			<p class="notice" role="status">Discord sign-in is awaiting operator configuration.</p>
+		{/if}
+	</section>
 </main>
 
 <style>
-	main { width: min(100%, 24rem); margin: 18vh auto; padding: 2rem; }
-	h1 { margin-bottom: 1.75rem; }
-	p { color: var(--muted); }
-	a { display: inline-block; padding: .65rem 1rem; border: 1px solid var(--border); border-radius: 4px; text-decoration: none; }
-	a:hover { background: #24282c; }
+	.login-shell {
+		min-height: 100dvh;
+		display: grid;
+		place-items: center;
+		padding: 1.5rem;
+	}
+	.login-card {
+		width: min(100%, 24rem);
+		padding: 2rem;
+	}
+	.brand-row {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: .75rem;
+		margin-bottom: .4rem;
+	}
+	.environment {
+		color: var(--muted);
+		font-size: .8125rem;
+	}
+	.context {
+		margin: 0 0 1.25rem;
+		font-size: .9375rem;
+		color: var(--text);
+	}
+	.context strong {
+		color: var(--accent);
+		font-weight: 550;
+	}
+	.description {
+		margin: 0 0 1.5rem;
+		color: var(--muted);
+		font-size: .875rem;
+	}
+	.discord-btn {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: .6rem;
+		width: 100%;
+		padding: .7rem 1rem;
+		background: #22262b;
+		border: 1px solid var(--border);
+		border-radius: 5px;
+		font-size: .9375rem;
+		font-weight: 500;
+		text-decoration: none;
+		transition: background .15s ease, border-color .15s ease;
+	}
+	.discord-btn:hover {
+		background: #2a2f35;
+		border-color: #464c53;
+	}
 </style>

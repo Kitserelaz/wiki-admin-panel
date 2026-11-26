@@ -9,5 +9,10 @@ export const load: PageServerLoad = ({ locals, url }) => {
 	if (locals.operator) {
 		redirect(303, returnTo ?? '/');
 	}
-	return { configured: configuration().ready, returnTo };
+	let ssoTarget: string | null = null;
+	if (returnTo) {
+		const redirectUri = new URL(returnTo, 'https://localhost').searchParams.get('redirect_uri');
+		if (redirectUri) ssoTarget = new URL(redirectUri).host;
+	}
+	return { configured: configuration().ready, returnTo, ssoTarget };
 };
