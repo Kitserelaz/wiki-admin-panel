@@ -30,6 +30,7 @@ const accessTokenLifetimeMs = 60 * 60 * 1000;
 
 const authorizationCodes = new Map<string, AuthorizationCodeEntry>();
 const accessTokens = new Map<string, AccessTokenEntry>();
+const ssoAuthorizedUsers = new Set<string>();
 
 export const returnToCookie = env.NODE_ENV === 'production' ? '__Host-cloudwiki_return_to' : 'cloudwiki_return_to';
 
@@ -119,11 +120,33 @@ export function createAuthorizationCode(input: {
 }): string {
 	pruneExpired();
 	const code = nonce();
+	ssoAuthorizedUsers.add(input.user.id);
 	authorizationCodes.set(code, {
 		...input,
 		expires: Date.now() + authCodeLifetimeMs
 	});
 	return code;
+}
+
+export function revokeSsoUser(userId: string): boolean {
+	for (const [code, entry] of authorizationCodes) {
+		if (entry.user.id === userId) authorizationCodes.delete(code);
+	}
+	for (const [token, entry] of accessTokens) {
+		if (entry.user.id === userId) accessTokens.delete(token);
+	}
+	return ssoAuthorizedUsers.delete(userId);
+}
+
+export function grafanaLogoutUrl(): string | null {
+	const config = ssoConfiguration();
+	const client = env.SSO_GRAFANA_CLIENT_ID?.trim()
+		? config.clients.get(env.SSO_GRAFANA_CLIENT_ID.trim())
+		: undefined;
+	if (!client) return null;
+	const firstUri = client.redirectUris.values().next().value;
+	if (!firstUri) return null;
+	return `${new URL(firstUri).origin}/logout`;
 }
 
 export function consumeAuthorizationCode(code: string): AuthorizationCodeEntry | null {

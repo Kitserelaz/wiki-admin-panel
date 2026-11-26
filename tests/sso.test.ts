@@ -21,6 +21,8 @@ const token = await import('../src/routes/sso/token/+server');
 const userinfo = await import('../src/routes/sso/userinfo/+server');
 const discovery = await import('../src/routes/sso/.well-known/openid-configuration/+server');
 const callback = await import('../src/routes/auth/discord/callback/+server');
+const logout = await import('../src/routes/auth/logout/+server');
+const loginPage = await import('../src/routes/login/+page.server');
 const { handle } = await import('../src/hooks.server');
 
 function cookies() {
@@ -246,5 +248,71 @@ describe('SSO OAuth2 provider', () => {
 		expect(doc.authorization_endpoint).toBe('https://admin.cloudwiki.us/sso/authorize');
 		expect(doc.token_endpoint).toBe('https://admin.cloudwiki.us/sso/token');
 		expect(doc.userinfo_endpoint).toBe('https://admin.cloudwiki.us/sso/userinfo');
+	});
+
+	test('logout redirects to /login when user has not used Grafana SSO', () => {
+		const jar = cookies();
+		auth.signIn(jar, { id: '987654321098765432', username: 'other' });
+		try {
+			logout.POST({
+				cookies: jar,
+				request: new Request('https://admin.cloudwiki.us/auth/logout', {
+					method: 'POST',
+					headers: { origin: 'https://admin.cloudwiki.us' }
+				}),
+				url: new URL('https://admin.cloudwiki.us/auth/logout')
+			} as any);
+			throw new Error('Expected redirect');
+		} catch (result: any) {
+			expect(result.status).toBe(303);
+			expect(result.location).toBe('/login');
+			expect(auth.operator(jar)).toBeNull();
+		}
+	});
+
+	test('logout revokes SSO tokens and redirects to Grafana /logout when user used Grafana SSO', () => {
+		const jar = cookies();
+		auth.signIn(jar, { id: env.CLIENT_ID, username: 'mizu' });
+		sso.createAuthorizationCode({
+			clientId: 'grafana',
+			redirectUri: 'https://grafana.cloudwiki.us/login/generic_oauth',
+			user: { id: env.CLIENT_ID, username: 'mizu' },
+			scope: 'openid profile email'
+		});
+		const { token: accessToken } = sso.createAccessToken({
+			clientId: 'grafana',
+			user: { id: env.CLIENT_ID, username: 'mizu' },
+			scope: 'openid profile email'
+		});
+		expect(sso.verifyAccessToken(`Bearer ${accessToken}`)).not.toBeNull();
+
+		try {
+			logout.POST({
+				cookies: jar,
+				request: new Request('https://admin.cloudwiki.us/auth/logout', {
+					method: 'POST',
+					headers: { origin: 'https://admin.cloudwiki.us' }
+				}),
+				url: new URL('https://admin.cloudwiki.us/auth/logout')
+			} as any);
+			throw new Error('Expected redirect');
+		} catch (result: any) {
+			expect(result.status).toBe(303);
+			expect(result.location).toBe('https://grafana.cloudwiki.us/logout');
+			expect(auth.operator(jar)).toBeNull();
+			expect(sso.verifyAccessToken(`Bearer ${accessToken}`)).toBeNull();
+		}
+	});
+
+	test('/login?source=grafana clears stale return_to cookie', () => {
+		const jar = cookies();
+		jar.set(sso.returnToCookie, '/sso/authorize?client_id=grafana', { path: '/' });
+		const data = loginPage.load({
+			cookies: jar,
+			locals: { operator: null },
+			url: new URL('https://admin.cloudwiki.us/login?source=grafana')
+		} as any);
+		expect(data).toEqual({ configured: true });
+		expect(jar.get(sso.returnToCookie)).toBeUndefined();
 	});
 });
