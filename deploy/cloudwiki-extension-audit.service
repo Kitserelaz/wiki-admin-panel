@@ -1,0 +1,31 @@
+[Unit]
+Description=CloudWiki extension compatibility audit
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+WorkingDirectory=/var/www
+StateDirectory=cloudwiki-extension-audit
+StateDirectoryMode=0700
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/bun/bun-linux-x64/bun run /var/www/scripts/audit-extension-updates.ts --workers 4 --format json --output ${STATE_DIRECTORY}/report.json
+TimeoutStartSec=30min
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+BindReadOnlyPaths=/etc/cloudwiki-extension-audit.gitconfig:/etc/gitconfig
+InaccessiblePaths=-/etc/cloudwiki -/etc/cloudwiki-deployment -/etc/wiki-admin-panel.env -/var/www/.env.production -/var/www/mediawiki/PrivateSettings.php
+MemoryMax=512M
+CPUWeight=25
+TasksMax=128

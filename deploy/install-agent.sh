@@ -35,6 +35,8 @@ finally:
     if os.path.exists(temporary): os.unlink(temporary)
 PY
 install -m 644 deploy/cloudwiki-admin-agent.service /etc/systemd/system/cloudwiki-admin-agent.service
+install -m 644 deploy/cloudwiki-extension-audit.service /etc/systemd/system/cloudwiki-extension-audit.service
+install -m 644 deploy/cloudwiki-extension-audit.gitconfig /etc/cloudwiki-extension-audit.gitconfig
 systemctl daemon-reload
 systemctl enable cloudwiki-admin-agent.service
 systemctl restart cloudwiki-admin-agent.service

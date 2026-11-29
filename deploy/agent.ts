@@ -1,5 +1,6 @@
 /** Root-owned host agent. Only its Unix socket is reachable by the panel. */
 import { Database } from 'bun:sqlite';
+import { auditSnapshot, auditUnit } from './extension-audit.ts';
 import { initializeDeployments, state as deploymentState, jobs as deploymentJobs, job as deploymentJob, enqueueDeployment, DeploymentError } from './deployment-store.ts';
 import { readFileSync, existsSync, statfsSync, chmodSync, chownSync, unlinkSync } from 'node:fs';
 import { execFile } from 'node:child_process';
@@ -272,6 +273,17 @@ const server = Bun.serve({
 		try {
 			const url = new URL(request.url);
 			const path = url.pathname;
+			if (path === '/audit-extensions') {
+				if (request.method === 'GET') {
+					const properties = await command(['systemctl', 'show', auditUnit, '--property=LoadState,ActiveState,Result,Job']);
+					if (!properties.split('\n').includes('LoadState=loaded')) throw new RequestError(503, 'Extension audit service is unavailable');
+					return Response.json(auditSnapshot(properties));
+				}
+				if (request.method === 'POST') {
+					await command(['systemctl', 'start', '--no-block', auditUnit]);
+					return Response.json({ accepted: true }, { status: 202 });
+				}
+			}
 			if (request.method === 'GET') {
 				if (path === '/deployments') {
 					const summary = deploymentState<any>(db, 'deployment:summary') || { collectedAt: 0, githubConfigured: false, panel: { commit: null, releases: [] }, mediawiki: {}, updates: {} };

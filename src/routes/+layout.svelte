@@ -20,6 +20,7 @@
 				<a href="/" aria-current={page.url.pathname === '/' ? 'page' : undefined}>Host health</a>
 				<a href="/services" aria-current={page.url.pathname === '/services' ? 'page' : undefined}>Services</a>
 				<a href="/deployments" aria-current={page.url.pathname === '/deployments' ? 'page' : undefined}>Deployments</a>
+				<a href="/audit-extensions" aria-current={page.url.pathname === '/audit-extensions' ? 'page' : undefined}>Audit Extensions</a>
 			</nav>
 			<div class="identity">
 				<span>{data.operator.username}</span>
@@ -101,8 +102,8 @@
 		.environment { margin-right: auto; }
 		.identity { gap: .4rem; }
 		.identity span { max-width: 8rem; }
-		nav { order: 3; flex-basis: 100%; margin: 0; gap: 1.5rem; }
-		nav a { padding: .65rem 0; }
+		nav { order: 3; flex-basis: 100%; margin: 0; gap: .95rem; overflow-x: auto; }
+		nav a { padding: .65rem 0; white-space: nowrap; }
 		.content { padding: 1.75rem 1rem 3rem; }
 	}
 	@media (max-width: 420px) { .environment { display: none; } }
