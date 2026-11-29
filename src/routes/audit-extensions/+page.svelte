@@ -1,12 +1,13 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { auditDispositions, type AuditDisposition, type AuditSnapshot } from '#lib/extension-audit.ts';
+	import { applicableCandidate, auditDispositions, type AuditDisposition, type AuditSnapshot } from '#lib/extension-audit.ts';
 	import { pollVisible, readApi } from '#lib/polling.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
 	let audit = $derived(data.snapshot);
 	let filter = $state<AuditDisposition | 'all'>('all');
+	let behindSort = $state<'ascending' | 'descending'>();
 	let submitting = $state(false);
 	let requestError = $state('');
 	let refreshFailed = $state(false);
@@ -23,9 +24,20 @@
 
 	let report = $derived(audit?.report);
 	let running = $derived(submitting || audit?.status === 'running');
-	let entries = $derived(auditDispositions
-		.filter((status) => filter === 'all' || status === filter)
-		.flatMap((status) => report?.entries.filter((entry) => entry.disposition === status) ?? []));
+	let entries = $derived.by(() => {
+		const filtered = auditDispositions
+			.filter((status) => filter === 'all' || status === filter)
+			.flatMap((status) => report?.entries.filter((entry) => entry.disposition === status) ?? []);
+		if (!behindSort) return filtered;
+		return filtered.sort((a, b) => {
+			const first = applicableCandidate(a)?.source?.behind;
+			const second = applicableCandidate(b)?.source?.behind;
+			if (first === second) return 0;
+			if (first == null) return 1;
+			if (second == null) return -1;
+			return behindSort === 'ascending' ? first - second : second - first;
+		});
+	});
 
 	onMount(() => pollVisible(async (signal) => {
 		if (submitting) return;
@@ -156,29 +168,60 @@
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex (Allow keyboard users to scroll the results table.) -->
 			<div class="table-scroll" role="region" aria-label="Extension results" tabindex="0">
 				<table aria-label="Extension audit results">
-					<thead><tr><th scope="col">Extension</th><th scope="col">Status</th><th scope="col">Candidate</th><th scope="col">Finding</th></tr></thead>
+					<thead>
+						<tr>
+							<th scope="col">Extension</th>
+							<th scope="col">Status</th>
+							<th scope="col">Installed version</th>
+							<th scope="col">Available version</th>
+							<th scope="col" aria-sort={behindSort}>
+								<button type="button" class="sort" title="Sort by commits behind the available version" onclick={() => behindSort = behindSort === 'descending' ? 'ascending' : 'descending'}>
+									Behind <span aria-hidden="true">{behindSort === 'ascending' ? '↑' : behindSort === 'descending' ? '↓' : '↕'}</span>
+								</button>
+							</th>
+							<th scope="col">Finding</th>
+						</tr>
+					</thead>
 					<tbody>
 						{#each entries as entry}
+							{@const candidate = applicableCandidate(entry)}
 							<tr>
 								<th scope="row">
 									{entry.name}
-									{#if entry.localVersion}<span class="detail muted">{entry.localVersion}</span>{/if}
 									{#if entry.path}<span class="detail muted">{entry.path}</span>{/if}
 								</th>
 								<td><span class="status" class:good={entry.disposition === 'current on supported channel'} class:warn={entry.disposition === 'blocked' || entry.disposition === 'unverified' || entry.disposition === 'source missing'} class:available={entry.disposition === 'update available'}>{labels[entry.disposition]}</span></td>
-								<td>
-									{#if entry.candidate}
-										{@const link = sourceLink(entry.candidate.url)}
-										{#if link}<a href={link}>{entry.candidate.revision.ref}</a>
-										{:else}{entry.candidate.revision.ref}{/if}
-									{:else}
-										<span class="muted">—</span>
-									{/if}
+								<td class="version">
+									{#if entry.localVersion}{entry.localVersion}
+									{:else if entry.installedCommit}<code title={entry.installedCommit}>{entry.installedCommit.slice(0, 12)}</code>
+									{:else}<span class="muted">—</span>{/if}
+								</td>
+								<td class="version">
+									{#if candidate}
+										{@const link = sourceLink(candidate.url)}
+										{@const revision = candidate.revision}
+										{@const version = revision.version || revision.commit?.slice(0, 12) || revision.ref}
+										{#if link}<a href={link} title={revision.commit}>{version}</a>
+										{:else}<span title={revision.commit}>{version}</span>{/if}
+										{#if !revision.version && version !== revision.ref}<span class="detail muted">{revision.ref}</span>{/if}
+									{:else}<span class="muted">—</span>{/if}
+								</td>
+								<td class="behind">
+									{#if candidate?.source?.behind != null}{candidate.source.behind}
+									{:else}<span class="muted" title="Commit distance unavailable">—</span>{/if}
 								</td>
 								<td>
 									{entry.reason}
 									{#if entry.notes}<span class="detail muted">{entry.notes}</span>{/if}
 									{#if entry.coordinated?.length}<span class="detail muted">Update together with {entry.coordinated.join(', ')}</span>{/if}
+									{#if entry.candidate && !candidate}
+										{@const link = sourceLink(entry.candidate.url)}
+										<span class="detail muted">
+											{entry.disposition === 'blocked' ? 'Blocked candidate' : 'Unverified candidate'}
+											{#if link}<a href={link}>{entry.candidate.revision.ref}</a>
+											{:else}{entry.candidate.revision.ref}{/if}
+										</span>
+									{/if}
 									{#if entry.blockedCandidate}
 										{@const link = sourceLink(entry.blockedCandidate.url)}
 										<span class="detail muted">
@@ -223,7 +266,10 @@
 	th { font-weight: 550; }
 	thead { background: var(--surface); }
 	tbody th { min-width: 10rem; }
-	td:nth-child(3) { min-width: 7rem; }
+	.version { min-width: 8rem; }
+	.behind { font-variant-numeric: tabular-nums; }
+	.sort { border: 0; padding: 0; font: inherit; white-space: nowrap; }
+	.sort span { color: var(--muted); }
 	td:last-child { min-width: 15rem; }
 	.detail { display: block; margin-top: .2rem; font-size: .8rem; }
 	.available { color: var(--accent); }

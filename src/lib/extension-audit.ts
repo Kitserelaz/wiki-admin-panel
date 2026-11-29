@@ -4,16 +4,29 @@ export const auditDispositions = [
 
 export type AuditDisposition = typeof auditDispositions[number];
 
+interface AuditCandidate {
+	url: string;
+	revision: { ref: string; version?: string; commit?: string };
+	source?: { behind?: number };
+}
+
 export interface AuditEntry {
 	name: string;
 	path?: string;
 	localVersion?: string;
+	installedCommit?: string;
 	disposition: AuditDisposition;
 	reason: string;
 	notes?: string;
-	candidate?: { url: string; revision: { ref: string } };
+	candidate?: AuditCandidate;
 	blockedCandidate?: { url: string; ref: string; reason: string };
 	coordinated?: string[];
+}
+
+export function applicableCandidate(entry: AuditEntry): AuditCandidate | undefined {
+	if (entry.disposition === 'update available' || entry.disposition === 'current on supported channel') {
+		return entry.candidate;
+	}
 }
 
 export interface AuditReport {
