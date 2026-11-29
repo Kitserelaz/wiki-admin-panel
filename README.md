@@ -47,7 +47,7 @@ Functional acceptance scenarios are documented in `docs/ACCEPTANCE.md` and remai
 
 The Audit Extensions tab runs the MediaWiki checkout's `scripts/audit-extension-updates.ts` in the on-demand `cloudwiki-extension-audit.service`. The audit uses the compatibility target modeled by the script and saves the latest successful report across panel restarts. Operators can start a fresh audit and filter the results by status.
 
-The agent installer registers the audit unit. Production needs a checkout at `/var/www` readable by the audit service’s dynamic user, PHP CLI and Composer on the service’s PATH, and outbound access to upstream Git and Composer repositories. For a failed run, review `sudo journalctl -u cloudwiki-extension-audit.service`.
+The agent installer registers the audit unit. Production needs a checkout at `/var/www` readable by the audit service’s dynamic user, PHP CLI with tokenizer at `/usr/bin/php` and Composer on the service’s PATH, and outbound access to upstream Git and Composer repositories. For a failed run, review `sudo journalctl -u cloudwiki-extension-audit.service`.
 
 ## Deployment history and resolution controls
 

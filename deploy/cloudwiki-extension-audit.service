@@ -10,7 +10,7 @@ WorkingDirectory=/var/www
 StateDirectory=cloudwiki-extension-audit
 StateDirectoryMode=0700
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-ExecStart=/opt/bun/bun-linux-x64/bun run /var/www/scripts/audit-extension-updates.ts --workers 4 --format json --output ${STATE_DIRECTORY}/report.json
+ExecStart=/opt/bun/bun-linux-x64/bun run /var/www/scripts/audit-extension-updates.ts --php /usr/local/libexec/cloudwiki-extension-audit-php --workers 4 --format json --output ${STATE_DIRECTORY}/report.json
 TimeoutStartSec=30min
 TimeoutStopSec=15s
 UMask=0077
