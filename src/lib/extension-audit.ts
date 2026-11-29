@@ -4,10 +4,18 @@ export const auditDispositions = [
 
 export type AuditDisposition = typeof auditDispositions[number];
 
+export const mergeStatuses = ['clean', 'conflicts', 'unverified'] as const;
+export type MergeStatus = typeof mergeStatuses[number];
+
+export type AuditMergeCheck =
+	| { status: 'clean' }
+	| { status: 'conflicts'; paths: string[] }
+	| { status: 'unverified'; reason: string };
+
 interface AuditCandidate {
 	url: string;
 	revision: { ref: string; version?: string; commit?: string };
-	source?: { behind?: number };
+	source?: { behind?: number; merge?: AuditMergeCheck };
 }
 
 export interface AuditEntry {

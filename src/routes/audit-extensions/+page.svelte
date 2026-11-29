@@ -1,12 +1,13 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { applicableCandidate, auditDispositions, type AuditDisposition, type AuditSnapshot } from '#lib/extension-audit.ts';
+	import { applicableCandidate, auditDispositions, mergeStatuses, type AuditDisposition, type AuditSnapshot, type MergeStatus } from '#lib/extension-audit.ts';
 	import { pollVisible, readApi } from '#lib/polling.ts';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
 	let audit = $derived(data.snapshot);
 	let filter = $state<AuditDisposition | 'all'>('all');
+	let mergeFilter = $state<MergeStatus | 'all'>('all');
 	let behindSort = $state<'ascending' | 'descending'>();
 	let submitting = $state(false);
 	let requestError = $state('');
@@ -22,12 +23,26 @@
 		'current on supported channel': 'Current'
 	};
 
+	const mergeLabels: Record<MergeStatus, string> = {
+		clean: 'Clean updates',
+		conflicts: 'Merge conflicts',
+		unverified: 'Unverified'
+	};
 	let report = $derived(audit?.report);
+	let mergeCounts = $derived.by(() => {
+		const counts: Record<MergeStatus, number> = { clean: 0, conflicts: 0, unverified: 0 };
+		for (const entry of report?.entries ?? []) {
+			if (entry.disposition === 'update available') counts[entry.candidate?.source?.merge?.status ?? 'unverified']++;
+		}
+		return counts;
+	});
 	let running = $derived(submitting || audit?.status === 'running');
 	let entries = $derived.by(() => {
 		const filtered = auditDispositions
 			.filter((status) => filter === 'all' || status === filter)
-			.flatMap((status) => report?.entries.filter((entry) => entry.disposition === status) ?? []);
+			.flatMap((status) => report?.entries.filter((entry) => entry.disposition === status) ?? [])
+			.filter((entry) => filter !== 'update available' || mergeFilter === 'all' ||
+				(entry.candidate?.source?.merge?.status ?? 'unverified') === mergeFilter);
 		if (!behindSort) return filtered;
 		return filtered.sort((a, b) => {
 			const first = applicableCandidate(a)?.source?.behind;
@@ -134,12 +149,28 @@
 
 		<div class="totals" role="group" aria-label="Filter by audit status">
 			{#each auditDispositions as status (status)}
-				<button type="button" aria-pressed={filter === status} onclick={() => filter = filter === status ? 'all' : status}>
+				<button type="button" aria-pressed={filter === status} onclick={() => {
+					filter = filter === status ? 'all' : status;
+					mergeFilter = 'all';
+				}}>
 					<span class="muted">{labels[status]}</span>
 					<span class="total-count">{report.totals[status]}</span>
 				</button>
 			{/each}
 		</div>
+
+		{#if filter === 'update available'}
+			<div class="merge-filters" role="group" aria-label="Filter available updates by Git merge result">
+				<button type="button" aria-pressed={mergeFilter === 'all'} onclick={() => mergeFilter = 'all'}>
+					All updates ({report.totals['update available']})
+				</button>
+				{#each mergeStatuses as status (status)}
+					<button type="button" aria-pressed={mergeFilter === status} onclick={() => mergeFilter = status}>
+						{mergeLabels[status]} ({mergeCounts[status]})
+					</button>
+				{/each}
+			</div>
+		{/if}
 
 		{#if report.diagnostics.length}
 			<details class="notice">
@@ -156,7 +187,7 @@
 			<h2>Extension results <span class="muted">({entries.length})</span></h2>
 			<label>
 				<span>Status</span>
-				<select bind:value={filter}>
+				<select bind:value={filter} onchange={() => mergeFilter = 'all'}>
 					<option value="all">All statuses</option>
 					{#each auditDispositions as status (status)}
 						<option value={status}>{labels[status]}</option>
@@ -185,6 +216,7 @@
 					<tbody>
 						{#each entries as entry}
 							{@const candidate = applicableCandidate(entry)}
+							{@const merge = candidate?.source?.merge}
 							<tr>
 								<th scope="row">
 									{entry.name}
@@ -212,6 +244,20 @@
 								</td>
 								<td>
 									{entry.reason}
+									{#if entry.disposition === 'update available'}
+										{#if merge?.status === 'clean'}
+											<span class="detail muted">Git merged the changes cleanly.</span>
+										{:else if merge?.status === 'conflicts'}
+											<span class="detail muted">
+												Merge conflicts{merge.paths.length ? ' · ' : ''}
+												{#each merge.paths as path, index}
+													{#if index}, {/if}<code>{path}</code>
+												{/each}
+											</span>
+										{:else}
+											<span class="detail muted">Merge unverified{merge ? ' · ' + merge.reason : ''}</span>
+										{/if}
+									{/if}
 									{#if entry.notes}<span class="detail muted">{entry.notes}</span>{/if}
 									{#if entry.coordinated?.length}<span class="detail muted">Update together with {entry.coordinated.join(', ')}</span>{/if}
 									{#if entry.candidate && !candidate}
@@ -238,7 +284,7 @@
 				</table>
 			</div>
 		{:else}
-			<p class="muted">No entries match this status.</p>
+			<p class="muted">No entries match these filters.</p>
 		{/if}
 	</section>
 {/if}
@@ -254,6 +300,8 @@
 	.totals button[aria-pressed='true'] .muted { color: var(--accent); }
 	.totals button:focus-visible { outline-offset: -3px; }
 	.total-count { display: block; margin-top: .2rem; font-size: 1.4rem; font-weight: 550; }
+	.merge-filters { display: flex; flex-wrap: wrap; gap: .5rem; margin: -.6rem 0 1.25rem; }
+	.merge-filters button[aria-pressed='true'] { color: var(--accent); border-color: #52736b; }
 	summary { cursor: pointer; }
 	.table-heading, label { display: flex; align-items: center; gap: .6rem; }
 	.table-heading { justify-content: space-between; margin: 1.25rem 0 .5rem; }
