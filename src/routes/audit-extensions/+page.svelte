@@ -120,14 +120,14 @@
 			</p>
 		</div>
 
-		<dl class="totals">
+		<div class="totals" role="group" aria-label="Filter by audit status">
 			{#each auditDispositions as status (status)}
-				<div>
-					<dt class="muted">{labels[status]}</dt>
-					<dd>{report.totals[status]}</dd>
-				</div>
+				<button type="button" aria-pressed={filter === status} onclick={() => filter = filter === status ? 'all' : status}>
+					<span class="muted">{labels[status]}</span>
+					<span class="total-count">{report.totals[status]}</span>
+				</button>
 			{/each}
-		</dl>
+		</div>
 
 		{#if report.diagnostics.length}
 			<details class="notice">
@@ -205,10 +205,12 @@
 	section { margin-top: 1.5rem; }
 	.report-heading p { margin: .35rem 0 0; font-size: .875rem; }
 	.totals { display: grid; grid-template-columns: repeat(6, 1fr); margin: 1rem 0 1.5rem; border: 1px solid var(--border); border-radius: 5px; }
-	.totals div { padding: .8rem 1rem; }
-	.totals div + div { border-left: 1px solid var(--border); }
-	dt { font-size: .875rem; }
-	dd { margin: .2rem 0 0; font-size: 1.4rem; font-weight: 550; }
+	.totals button { padding: .8rem 1rem; border: 0; border-radius: 0; text-align: left; }
+	.totals button + button { border-left: 1px solid var(--border); }
+	.totals button[aria-pressed='true'] { background: var(--surface); box-shadow: inset 0 -2px var(--accent); }
+	.totals button[aria-pressed='true'] .muted { color: var(--accent); }
+	.totals button:focus-visible { outline-offset: -3px; }
+	.total-count { display: block; margin-top: .2rem; font-size: 1.4rem; font-weight: 550; }
 	summary { cursor: pointer; }
 	.table-heading, label { display: flex; align-items: center; gap: .6rem; }
 	.table-heading { justify-content: space-between; margin: 1.25rem 0 .5rem; }
@@ -228,7 +230,7 @@
 	.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 	@media (max-width: 760px) {
 		.totals { grid-template-columns: repeat(3, 1fr); }
-		.totals div:nth-child(4) { border-left: 0; }
-		.totals div:nth-child(n + 4) { border-top: 1px solid var(--border); }
+		.totals button:nth-child(4) { border-left: 0; }
+		.totals button:nth-child(n + 4) { border-top: 1px solid var(--border); }
 	}
 </style>
