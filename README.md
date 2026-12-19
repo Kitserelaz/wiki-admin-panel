@@ -1,6 +1,6 @@
 # CloudWiki admin panel
 
-SvelteKit panel with Discord OAuth sign-in restricted to explicitly allowed Discord user IDs.
+SvelteKit panel with username/password sign-in and Discord OAuth sign-in restricted to explicitly allowed Discord user IDs.
 
 ## Configuration
 
@@ -8,7 +8,9 @@ Copy `.env.example` to `.env` for development. Set `DISCORD_CLIENT_ID`, `DISCORD
 
 Register `https://admin.cloudwiki.us/auth/discord/callback` in the Discord application's OAuth2 redirect list. For local development, also register `http://localhost:5173/auth/discord/callback`.
 
-Only the `identify` scope is requested. Every protected request checks the session and current allowlist. Sessions expire after eight hours and are cleared when the server restarts. Sign-out deletes the server-side session. Production cookies are Secure, HttpOnly, and SameSite=Lax.
+Set `LOCAL_ADMIN_USERNAME` and `LOCAL_ADMIN_PASSWORD` for username/password sign-in. Local sign-in is disabled unless a password is configured. The username defaults to `admin`.
+
+Only the `identify` scope is requested. Every protected request checks the session; Discord sessions are also rechecked against the current allowlist. Sessions expire after eight hours and are cleared when the server restarts. Sign-out deletes the server-side session. Production cookies are Secure, HttpOnly, and SameSite=Lax.
 
 ## Development
 
@@ -69,3 +71,15 @@ Native MediaWiki deployment resolves the latest main commit and invokes the fixe
 Configuration and source reviews expire after 30 minutes. Pending published-source reconciliation can use its retained review for up to 30 days. Configuration credentials stay metadata-only in the UI. Source credential files, symlinks, and non-file entries require SSH review. Source publication requires production HEAD to match remote main and uses a fast-forward push. Archived discarded edits and baseline backups live under `/var/lib/cloudwiki-deployment` for 30 days, accessible through SSH.
 
 A source recovery archive includes a manifest mapping selected paths to files, their original mode and HEAD, plus staged-state recovery data. Restore selected files and staged entries deliberately from SSH, preserving unrelated live edits. Recompute deployment blockers after any recovery.
+
+## DomainAgeFilter
+
+The protected /domain-age-filter page shows up to 2,000 retained PHP service
+journal events over seven days. It refreshes every ten seconds while visible.
+Totals cover evaluated edit attempts, including retries. Multiple domain checks
+can occur per attempt. Filtered rows do not change the selected period's totals.
+An empty report means no retained events. An agent failure is shown separately.
+
+The native host agent exposes only validated fields from the cloudwiki-domain-age
+identifier on cloudwiki-php.service. The panel gets no journal access. Enable
+DomainAgeFilterJournal on MediaWiki to collect decisions. There is no backfill.

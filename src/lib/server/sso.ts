@@ -194,6 +194,7 @@ export function verifyAccessToken(authHeader: string | null): AccessTokenEntry |
 	const token = authHeader.replace(/^Bearer\s+/i, '').trim();
 	const entry = accessTokens.get(token);
 	if (!entry || entry.expires <= Date.now()) return null;
+	if (entry.user.source === 'local') return entry;
 	const authConfig = authConfiguration();
 	if (!authConfig.ready || !authConfig.allowedIds.has(entry.user.id)) {
 		accessTokens.delete(token);

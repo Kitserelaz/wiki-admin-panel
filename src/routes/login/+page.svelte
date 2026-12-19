@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { PageProps } from './$types';
-	let { data }: PageProps = $props();
+	let { data, form }: PageProps = $props();
 </script>
 
 <svelte:head><title>Sign in · CloudWiki Admin</title></svelte:head>
@@ -14,9 +14,32 @@
 			<p class="context">Admin Panel</p>
 		{/if}
 
-		<p class="description">Operator access is restricted to allowlisted Discord accounts.</p>
+		<p class="description">Sign in with an operator account or an allowlisted Discord account.</p>
+
+		{#if data.localEnabled}
+			<form class="credentials" method="POST">
+				{#if data.returnTo}
+					<input type="hidden" name="returnTo" value={data.returnTo} />
+				{/if}
+				<label class="field">
+					<span>Username</span>
+					<input name="username" autocomplete="username" required value={form?.username ?? ''} />
+				</label>
+				<label class="field">
+					<span>Password</span>
+					<input type="password" name="password" autocomplete="current-password" required />
+				</label>
+				{#if form?.error}
+					<p class="error" role="alert">{form.error}</p>
+				{/if}
+				<button class="submit" type="submit">Sign in</button>
+			</form>
+		{:else}
+			<p class="notice" role="status">Password sign-in is not configured.</p>
+		{/if}
 
 		{#if data.configured}
+			<div class="divider"><span>or</span></div>
 			<a
 				class="discord-btn"
 				href={data.returnTo ? `/auth/discord?returnTo=${encodeURIComponent(data.returnTo)}` : '/auth/discord'}
@@ -60,6 +83,63 @@
 		margin: 0 0 2rem;
 		color: var(--muted);
 		font-size: 1rem;
+	}
+	.credentials {
+		display: grid;
+		gap: 1rem;
+	}
+	.field {
+		display: grid;
+		gap: .35rem;
+		color: var(--muted);
+		font-size: .875rem;
+	}
+	.field input {
+		width: 100%;
+		padding: .7rem .8rem;
+		background: #0f1113;
+		border: 1px solid var(--border);
+		border-radius: 5px;
+		color: var(--text);
+		font: inherit;
+	}
+	.field input:hover {
+		border-color: #464c53;
+	}
+	.error {
+		margin: 0;
+		color: #e5aaa5;
+		font-size: .875rem;
+	}
+	.submit {
+		padding: .8rem 1.25rem;
+		background: var(--accent);
+		border: 1px solid var(--accent);
+		border-radius: 5px;
+		color: #111315;
+		font-size: 1rem;
+		font-weight: 600;
+		cursor: pointer;
+	}
+	.submit:hover {
+		background: #b6e3d6;
+	}
+	.divider {
+		display: flex;
+		align-items: center;
+		gap: .75rem;
+		margin: 1.5rem 0;
+		color: var(--muted);
+		font-size: .8rem;
+		letter-spacing: .08em;
+		text-transform: uppercase;
+	}
+	.divider::before,
+	.divider::after {
+		content: '';
+		flex: 1;
+		height: 1px;
+		background: var(--border);
 	}
 	.discord-btn {
 		display: flex;

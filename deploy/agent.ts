@@ -1,5 +1,6 @@
 /** Root-owned host agent. Only its Unix socket is reachable by the panel. */
 import { Database } from 'bun:sqlite';
+import { domainAgeReport } from './domain-age.ts';
 import { auditSnapshot, auditUnit } from './extension-audit.ts';
 import { initializeDeployments, state as deploymentState, jobs as deploymentJobs, job as deploymentJob, enqueueDeployment, DeploymentError } from './deployment-store.ts';
 import { readFileSync, existsSync, statfsSync, chmodSync, chownSync, unlinkSync } from 'node:fs';
@@ -285,6 +286,10 @@ const server = Bun.serve({
 				}
 			}
 			if (request.method === 'GET') {
+				if (path === '/domain-age-filter') {
+					if (!native) throw new RequestError(503, 'Filter reporting requires the native farm');
+					return Response.json(await domainAgeReport(command));
+				}
 				if (path === '/deployments') {
 					const summary = deploymentState<any>(db, 'deployment:summary') || { collectedAt: 0, githubConfigured: false, panel: { commit: null, releases: [] }, mediawiki: {}, updates: {} };
 					const heartbeat = deploymentState<number>(db, 'deployment:heartbeat') || 0;

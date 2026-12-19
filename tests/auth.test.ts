@@ -9,6 +9,7 @@ Object.assign(process.env, env);
 const auth = await import('../src/lib/server/auth');
 const callback = await import('../src/routes/auth/discord/callback/+server');
 const login = await import('../src/routes/auth/discord/+server');
+const loginPage = await import('../src/routes/login/+page.server');
 const { handle } = await import('../src/hooks.server');
 
 function cookies() {
@@ -16,7 +17,11 @@ function cookies() {
 	return { values, get: (key: string) => values.get(key), set: (key: string, value: string) => values.set(key, value), delete: (key: string) => values.delete(key) } as unknown as Cookies & { values: Map<string, string> };
 }
 
-beforeEach(() => { process.env.DISCORD_ALLOWED_USER_IDS = '123456789012345678, 987654321098765432'; });
+beforeEach(() => {
+	process.env.LOCAL_ADMIN_USERNAME = 'admin';
+	process.env.LOCAL_ADMIN_PASSWORD = 'fixture-only-password';
+	process.env.DISCORD_ALLOWED_USER_IDS = '123456789012345678, 987654321098765432';
+});
 
 describe('operator authentication', () => {
 	test('parses IDs as strings and supports existing credential names', () => {
@@ -49,6 +54,47 @@ describe('operator authentication', () => {
 		auth.signIn(jar, { id: env.CLIENT_ID, username: 'operator' });
 		process.env.DISCORD_ALLOWED_USER_IDS = '';
 		expect(auth.operator(jar)).toBeNull();
+	});
+	test('disables local sign-in when no password is configured', () => {
+		delete process.env.LOCAL_ADMIN_PASSWORD;
+		expect(auth.localAdminConfiguration().ready).toBe(false);
+		expect(auth.verifyLocalAdmin('admin', '')).toBe(false);
+	});
+	test('accepts the local admin credentials and rejects anything else', () => {
+		expect(auth.localAdminConfiguration()).toMatchObject({ username: 'admin', password: 'fixture-only-password', ready: true });
+		expect(auth.verifyLocalAdmin('admin', 'fixture-only-password')).toBe(true);
+		expect(auth.verifyLocalAdmin('admin', 'wrong')).toBe(false);
+		expect(auth.verifyLocalAdmin('root', 'fixture-only-password')).toBe(false);
+		expect(auth.verifyLocalAdmin('', '')).toBe(false);
+	});
+	test('keeps local sessions without a Discord allowlist', () => {
+		const jar = cookies();
+		process.env.DISCORD_ALLOWED_USER_IDS = '';
+		auth.signInLocal(jar, 'admin');
+		expect(auth.operator(jar)).toMatchObject({ id: 'local:admin', username: 'admin', source: 'local' });
+	});
+	test('signs in through the login form action', async () => {
+		const jar = cookies();
+		const request = new Request('https://admin.cloudwiki.us/login', {
+			method: 'POST',
+			body: new URLSearchParams({ username: 'admin', password: 'fixture-only-password' })
+		});
+		try {
+			await loginPage.actions.default({ request, cookies: jar } as any);
+			throw new Error('Expected redirect');
+		} catch (result: any) {
+			expect(result.status).toBe(303);
+			expect(result.location).toBe('/');
+		}
+		expect(auth.operator(jar)?.username).toBe('admin');
+	});
+	test('rejects a bad password through the login form action', async () => {
+		const request = new Request('https://admin.cloudwiki.us/login', {
+			method: 'POST',
+			body: new URLSearchParams({ username: 'admin', password: 'wrong' })
+		});
+		const result = await loginPage.actions.default({ request, cookies: cookies() } as any);
+		expect(result.status).toBe(400);
 	});
 	test('redirects anonymous protected requests before resolving them', async () => {
 		let resolved = false;

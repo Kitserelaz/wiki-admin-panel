@@ -21,6 +21,7 @@
 				<a href="/services" aria-current={page.url.pathname === '/services' ? 'page' : undefined}>Services</a>
 				<a href="/deployments" aria-current={page.url.pathname === '/deployments' ? 'page' : undefined}>Deployments</a>
 				<a href="/audit-extensions" aria-current={page.url.pathname === '/audit-extensions' ? 'page' : undefined}>Audit Extensions</a>
+				<a href="/domain-age-filter" aria-current={page.url.pathname === '/domain-age-filter' ? 'page' : undefined}>DomainAgeFilter</a>
 			</nav>
 			<div class="identity">
 				<span>{data.operator.username}</span>
@@ -97,7 +98,7 @@
 	.identity { display: flex; align-items: center; gap: .8rem; margin-left: auto; color: var(--muted); font-size: .875rem; }
 	.identity span { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.content { max-width: 1440px; padding: 2.5rem 2rem 4rem; margin: auto; }
-	@media (max-width: 760px) {
+	@media (max-width: 1100px) {
 		.header-content { flex-wrap: wrap; gap: .75rem; padding: .9rem 1rem 0; }
 		.environment { margin-right: auto; }
 		.identity { gap: .4rem; }
