@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { initializeDeployments, job, saveState, state } from '../deploy/deployment-store.ts';
-import { nextDaily, enqueueChecks, enqueueUpdate, getSelection, parseUpdate, policy, scheduleUpdate, snapshot, tested } from '../deploy/update-store.ts';
+import { nextDaily, resumeTest, enqueueChecks, enqueueUpdate, getSelection, parseUpdate, policy, scheduleUpdate, snapshot, tested } from '../deploy/update-store.ts';
 import { extensionReport, latestRelease } from '../deploy/update-sources.ts';
 import { backupTime, UpdateWorker, verifyResult, verifyRun, type UpdateHost } from '../deploy/update-worker.ts';
 import { initialPolicy, testLifetime, type Candidate, type Policy, type UpdateRequest } from '../src/lib/system-updates.ts';
@@ -275,5 +275,57 @@ describe('Tested revision and live deployment gates', () => {
 		await worker.execute(selected);
 		expect(stages).toHaveLength(3);
 		expect(job(db, id)?.actor).toBe(actor);
+	});
+});
+
+describe('GitHub dispatch propagation and reconnection', () => {
+	const plan = { kind: scope, base: sha, extensions: [{ name: 'Example', ref: 'REL1_47', commit: target }] };
+	const hash = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+	test('waits for metadata before trusting a run without dispatching twice', async () => {
+		const { host, db, stages } = fixture();
+		const api = host.api;
+		let reads = 0;
+		host.api = async (path, ...rest) => {
+			if (path === 'actions/runs/14') {
+				if (++reads === 1) throw new Error('404');
+				if (reads === 2) return { ...run, display_title: '', status: 'queued' };
+			}
+			return api(path, ...rest);
+		};
+		const pauses: number[] = [];
+		const worker = new UpdateWorker(db, host, async ms => { pauses.push(ms); });
+		expect((await worker.prepare(plan, id)).commit).toBe(target);
+		expect(pauses).toEqual([5000, 5000]);
+		expect(stages).toEqual(['dispatch']);
+	});
+	test('a persistent mismatch always fails closed', async () => {
+		const { host, db, stages } = fixture();
+		const api = host.api;
+		host.api = async (path, ...rest) => path === 'actions/runs/14' ? { ...run, head_sha: target } : api(path, ...rest);
+		const worker = new UpdateWorker(db, host, async () => {});
+		await expect(worker.prepare(plan, id)).rejects.toThrow('identity');
+		expect(stages).toEqual(['dispatch']);
+	});
+	test('resumes a failed manual test against its exact plan without posting, deploying or changing pins', async () => {
+		const { host, db, stages } = fixture();
+		saveState(db, 'system:scan:extensions', { ...scan(), checked: now() });
+		enqueueUpdate(db, request({ op: 'test', scope, names: ['Example'], scan: id }, id));
+		const saved = { workflowRunId: 14, base: sha, planHash: hash };
+		const fail = (detail: unknown) => db.query("UPDATE deployment_jobs SET status='failed',detail=? WHERE id=?").run(JSON.stringify(detail), id);
+		for (const detail of [{}, { ...saved, activationAttempted: true }, { ...saved, candidate }]) {
+			fail(detail);
+			expect(() => resumeTest(db, id)).toThrow('resumable');
+		}
+		fail(saved);
+		expect(resumeTest(db, id)).toEqual({ id, runId: 14 });
+		const api = host.api;
+		host.api = async (path, ...rest) => path.startsWith('commits/cloudwiki/') ? source(hash) : api(path, ...rest);
+		const worker = new UpdateWorker(db, host);
+		expect(await worker.execute(job(db, id)!)).toMatchObject({ candidate: { commit: target } });
+		expect(stages).toEqual([]);
+		fail({ ...saved, planHash: 'a'.repeat(64) });
+		await expect(worker.prepare(plan, id)).rejects.toThrow('exact plan');
+		expect(stages).toEqual([]);
+		expect(policy(db)).toEqual(initialPolicy);
 	});
 });

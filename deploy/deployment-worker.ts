@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createSign, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, chownSync, lstatSync, readdirSync, renameSync, symlinkSync, readlinkSync, unlinkSync, rmSync, statSync } from 'node:fs';
-import { enqueueChecks, scheduleUpdate } from './update-store.ts';
+import { enqueueChecks, resumeTest, scheduleUpdate } from './update-store.ts';
 import { UpdateWorker } from './update-worker.ts';
 import { spawn } from 'node:child_process';
 import { initializeDeployments, state, saveState, job, jobs } from './deployment-store.ts';
@@ -428,6 +428,11 @@ function cleanup() {
 async function main() {
 	if (process.getuid?.() !== 0) throw new Error('Deployment worker requires root');
 	mkdirSync(releases, { recursive: true, mode: 0o755 });
+	const resume = process.argv.indexOf('--resume-update-test');
+	if (resume >= 0) {
+		console.info(JSON.stringify(resumeTest(db, process.argv[resume + 1])));
+		return;
+	}
 	const testScope = process.argv.includes('--test-eligible-extensions') ? 'extensions'
 		: process.argv.includes('--test-core-patch') ? 'core' : undefined;
 	if (process.argv.includes('--check-system-updates') || testScope) {

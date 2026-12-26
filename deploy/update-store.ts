@@ -109,6 +109,26 @@ export function enqueueChecks(db: Database, time = now(), testScope?: Scope) {
 	}).immediate();
 }
 
+// Reattach to an existing manual test. The worker verifies the stored plan
+// digest again. No scheduled job, deployment or unknown dispatch is resumed.
+export function resumeTest(db: Database, id: string, time = now()) {
+	return db.transaction(() => {
+		valid(validId(id), 'Invalid operation ID');
+		valid(!state(db, 'deployment:maintenance') && time - (state<number>(db, 'deployment:heartbeat') || 0) < 45,
+			'Deployment worker is not ready', 503);
+		valid(!db.query("SELECT 1 FROM deployment_jobs WHERE status IN ('queued','running')").get(),
+			'Another operation is in progress', 409);
+		const previous = job(db, id);
+		const update = previous?.request.update;
+		valid(previous?.application === 'mediawiki' && previous.action === 'system_update' && previous.status === 'failed'
+			&& update?.op === 'test' && Number.isSafeInteger(previous.detail?.workflowRunId)
+			&& !previous.detail?.activationAttempted && !previous.detail?.candidate, 'No resumable test found', 409);
+		getSelection(db, update, time);
+		db.query("UPDATE deployment_jobs SET status='queued',finished=NULL,result=NULL WHERE id=?").run(id);
+		return { id, runId: previous.detail?.workflowRunId };
+	}).immediate();
+}
+
 export function nextDaily(hour: number, time: number) {
 	const today = Math.floor(time / 86400) * 86400 + hour * 3600;
 	return today > time ? today : today + 86400;

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { Database } from 'bun:sqlite';
 import { auditSnapshot, auditUnit } from './extension-audit.ts';
-import { state, saveState } from './deployment-store.ts';
+import { job, state, saveState } from './deployment-store.ts';
 import { currentUpdate, getSelection, policy, tested } from './update-store.ts';
 import { checkCore, extensionReport, sha, type Targets } from './update-sources.ts';
 import type { DeploymentJob, DeploymentSummary } from '../src/lib/deployments.ts';
@@ -59,7 +59,27 @@ export function backupTime(marker: any, start: number, now: number) {
 }
 
 export class UpdateWorker {
-	constructor(private db: Database, private host: UpdateHost) {}
+	constructor(private db: Database, private host: UpdateHost, private pause = (ms: number) => Bun.sleep(ms)) {}
+
+	// Dispatch can return an ID before Actions has populated the title and
+	// branch metadata. Only retry reads. Never issue another dispatch on error.
+	private async observe(runId: number, operation: string, base: string) {
+		for (let attempt = 0; ; attempt++) {
+			try {
+				const run = await this.host.api('actions/runs/' + runId);
+				verifyRun(run, runId, operation, base);
+				if (run.status === 'completed') return { run };
+				const jobs = (await this.host.api(`actions/runs/${runId}/jobs?per_page=10`)).jobs;
+				const running = jobs.find((item: any) => item.status === 'in_progress');
+				const stage = running?.steps?.find((step: any) => step.status === 'in_progress')?.name;
+				return { run, phase: stage || running?.name || 'Waiting for the isolated runner' };
+			} catch (cause) {
+				if (attempt >= 6 || this.host.stopping()) throw cause;
+				if (!attempt) this.phase(operation, 'Waiting for GitHub to confirm the workflow identity and status');
+				await this.pause(5000);
+			}
+		}
+	}
 	private phase(id: string, phase: string) {
 		this.host.log(id, phase + '\n');
 		this.host.detail(id, { phase });
@@ -113,20 +133,28 @@ export class UpdateWorker {
 		const raw = JSON.stringify(plan);
 		ensure(Buffer.byteLength(raw) <= 60000, 'Select a smaller batch');
 		const planHash = digest(raw);
-		this.phase(id, 'Requesting an isolated build from ' + plan.base.slice(0, 12));
-		this.host.detail(id, { planHash, base: plan.base });
-		const reply = await this.host.api(`actions/workflows/${workflow}/dispatches`, 'POST',
-			{ ref: 'main', inputs: { operation: id, plan: raw } });
-		const runId = reply?.workflow_run_id;
-		ensure(Number.isSafeInteger(runId) && runId > 0, 'Workflow dispatch was not confirmed. Inspect GitHub Actions before retrying.');
-		const workflowUrl = `https://github.com/${repository}/actions/runs/${runId}`;
-		this.host.detail(id, { workflowRunId: runId, workflowUrl });
+		const saved = job(this.db, id)?.detail;
+		let runId: number;
+		if (saved?.workflowRunId !== undefined) {
+			ensure(saved.base === plan.base && saved.planHash === planHash && typeof saved.workflowRunId === 'number'
+				&& Number.isSafeInteger(saved.workflowRunId) && saved.workflowRunId > 0, 'Saved test does not match this exact plan');
+			runId = saved.workflowRunId;
+			this.phase(id, 'Reconnecting to the original test run');
+		} else {
+			this.phase(id, 'Requesting an isolated build from ' + plan.base.slice(0, 12));
+			this.host.detail(id, { planHash, base: plan.base });
+			const reply = await this.host.api(`actions/workflows/${workflow}/dispatches`, 'POST',
+				{ ref: 'main', inputs: { operation: id, plan: raw } });
+			runId = reply?.workflow_run_id;
+			ensure(Number.isSafeInteger(runId) && runId > 0, 'Workflow dispatch was not confirmed. Inspect GitHub Actions before retrying.');
+			const workflowUrl = `https://github.com/${repository}/actions/runs/${runId}`;
+			this.host.detail(id, { workflowRunId: runId, workflowUrl });
+		}
 		const expected = { operation: id, base: plan.base, kind: plan.kind, runId, planHash };
 		const deadline = Date.now() + 145 * 60000;
 		let previous = '';
 		while (Date.now() < deadline && !this.host.stopping()) {
-			const run = await this.host.api('actions/runs/' + runId);
-			verifyRun(run, runId, id, plan.base);
+			const { run, phase } = await this.observe(runId, id, plan.base);
 			if (run.status === 'completed') {
 				ensure(run.conclusion === 'success', `Update testing ended with ${run.conclusion}. Review the workflow log. Production is unchanged.`);
 				const checked = await this.result(expected);
@@ -137,12 +165,8 @@ export class UpdateWorker {
 				this.phase(id, checked.review ? 'Testing passed. Manual review is required.' : 'Isolated tests passed');
 				return candidate;
 			}
-			const jobs = (await this.host.api(`actions/runs/${runId}/jobs?per_page=10`)).jobs;
-			const running = jobs.find((item: any) => item.status === 'in_progress');
-			const stage = running?.steps?.find((step: any) => step.status === 'in_progress')?.name;
-			const phase = stage || running?.name || 'Waiting for the isolated runner';
-			if (previous !== phase) { this.phase(id, phase); previous = phase; }
-			await Bun.sleep(15000);
+			if (phase && previous !== phase) { this.phase(id, phase); previous = phase; }
+			await this.pause(15000);
 		}
 		throw new Error('Testing was interrupted. Production has not been changed. Inspect the workflow before retrying.');
 	}
