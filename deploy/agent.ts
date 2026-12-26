@@ -21,8 +21,8 @@ if (config.project !== 'cloudwiki-production' || (!native && !config.services.le
 const targets = new Set([...units.map((unit) => `unit:${unit}`), ...config.services.map((name) => `container:${name}`)]);
 process.umask(0o077);
 const db = new Database('/var/lib/cloudwiki-admin-agent/metrics.sqlite', { create: true, strict: true });
-db.exec(`PRAGMA journal_mode=WAL;
-PRAGMA busy_timeout=5000;
+db.exec(`PRAGMA busy_timeout=5000;
+PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS samples (ts INTEGER PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS operations (
  id TEXT PRIMARY KEY, actor TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL,
@@ -342,7 +342,7 @@ const server = Bun.serve({
 				let body;
 				try { body = await request.json(); } catch { throw new RequestError(400, 'Invalid request body'); }
 				if (!body || Array.isArray(body) || typeof body !== 'object') throw new RequestError(400, 'Invalid request body');
-				return Response.json(enqueue(body), { status: 202 });
+				return Response.json(enqueue.immediate(body), { status: 202 });
 			}
 			throw new RequestError(404, 'Unknown agent endpoint');
 		} catch (error) {

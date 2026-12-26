@@ -58,5 +58,5 @@ export function enqueueDeployment(db: Database, body: Record<string, unknown>) {
 		if (count.n >= 10) throw new DeploymentError(429, 'Deployment queue is full');
 		db.query('INSERT INTO deployment_jobs (id,actor,application,action,request,status,created) VALUES (?,?,?,?,?,?,?)').run(id, actor, application, action, JSON.stringify(request), 'queued', Math.floor(Date.now() / 1000));
 		return job(db, id)!;
-	})();
+	}).immediate();
 }

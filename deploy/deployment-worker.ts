@@ -13,7 +13,7 @@ const active = '/opt/wiki-admin-panel-build';
 const bun = '/opt/bun/bun-linux-x64/bun';
 const repositories = { panel: 'Kitserelaz/wiki-admin-panel', mediawiki: 'Kitserelaz/mediawiki-www' };
 const db = new Database('/var/lib/cloudwiki-admin-agent/metrics.sqlite', { create: false, strict: true });
-db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000');
+db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL');
 initializeDeployments(db);
 process.umask(0o077);
 const now = () => Math.floor(Date.now() / 1000);
@@ -439,7 +439,7 @@ async function main() {
 			const deployments = db.query("SELECT COUNT(*) AS n FROM deployment_jobs WHERE status IN ('queued','running')").get() as { n: number };
 			if (restarts.n || deployments.n) throw new Error('Wait for pending operations before installing deployment services');
 			saveState(db, 'deployment:maintenance', true);
-		})();
+		}).immediate();
 		return;
 	}
 	if (process.argv.includes('--finish-install')) { saveState(db, 'deployment:maintenance', false); return; }
@@ -468,7 +468,6 @@ async function main() {
 	let lastRefresh = Date.now();
 	let lastSchedule = 0;
 	while (!stopping) {
-		saveState(db, 'deployment:heartbeat', now());
 		if (Date.now() - lastSchedule >= 15000 && existsSync('/etc/cloudwiki/runtime.json')) {
 			scheduleUpdate(db);
 			lastSchedule = Date.now();
@@ -481,7 +480,7 @@ async function main() {
 			if (!selected) return null;
 			db.query("UPDATE deployment_jobs SET status='running',started=? WHERE id=?").run(now(), selected.id);
 			return job(db, selected.id);
-		})();
+		}).immediate();
 		if (next) {
 			if (next.application === 'panel' && ['deploy', 'rollback'].includes(next.action)) {
 				try { await run(['flock', '-n', '/run/wiki-admin-panel-deploy.lock', bun, '/usr/local/libexec/cloudwiki-deployment-worker.js', '--run-job', next.id], { timeout: 1500000 }); }
