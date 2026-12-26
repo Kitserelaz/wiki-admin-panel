@@ -428,9 +428,11 @@ function cleanup() {
 async function main() {
 	if (process.getuid?.() !== 0) throw new Error('Deployment worker requires root');
 	mkdirSync(releases, { recursive: true, mode: 0o755 });
-	if (process.argv.includes('--check-system-updates')) {
+	const testScope = process.argv.includes('--test-eligible-extensions') ? 'extensions'
+		: process.argv.includes('--test-core-patch') ? 'core' : undefined;
+	if (process.argv.includes('--check-system-updates') || testScope) {
 		if (!existsSync('/etc/cloudwiki/runtime.json')) throw new Error('A native farm is required');
-		console.info(JSON.stringify(enqueueChecks(db)));
+		console.info(JSON.stringify(enqueueChecks(db, now(), testScope)));
 		return;
 	}
 	if (process.argv.includes('--begin-install')) {

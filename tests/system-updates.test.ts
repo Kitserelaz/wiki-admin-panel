@@ -120,6 +120,20 @@ describe('Agent queue and update policy', () => {
 		expect(policy(db)).toEqual(initialPolicy);
 		expect(() => enqueueUpdate(db, { ...request(check), actor: 'system:verification' }, at)).toThrow('Invalid operator');
 	});
+	test('the root test command requires a fresh eligible selection and can only stage it', () => {
+		const db = database();
+		expect(() => enqueueChecks(db, at, 'extensions')).toThrow('Check');
+		saveState(db, 'system:scan:extensions', scan());
+		enqueueUpdate(db, config({ pins: ['Example'] }), at);
+		expect(() => enqueueChecks(db, at, 'extensions')).toThrow('eligible');
+		enqueueUpdate(db, config({ revision: 1, extensions: 'deploy' }), at);
+		const [staged] = enqueueChecks(db, at, 'extensions');
+		expect(job(db, staged.id)?.request.update).toEqual({ op: 'test', scope, names: ['Example'], scan: id });
+		const coreDB = database();
+		saveState(coreDB, 'system:scan:core', { id, base: sha, installed: '1.47.1', available: '1.47.2', checked: at });
+		const [core] = enqueueChecks(coreDB, at, 'core');
+		expect(job(coreDB, core.id)?.request.update).toEqual({ op: 'test', scope: 'core', names: [], scan: id });
+	});
 	test('runs core every six hours and handles the weekly extension window once in UTC', () => {
 		const db = database();
 		enqueueUpdate(db, config({ core: 'test', extensions: 'deploy' }), at);

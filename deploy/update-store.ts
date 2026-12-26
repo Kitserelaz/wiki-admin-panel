@@ -80,12 +80,27 @@ function insert(db: Database, id: string, actor: string, update: WorkerRequest, 
 }
 
 // Local root-only smoke test. Never accept this actor through the panel API.
-export function enqueueChecks(db: Database, time = now()) {
+export function enqueueChecks(db: Database, time = now(), testScope?: Scope) {
 	return db.transaction(() => {
 		valid(!state(db, 'deployment:maintenance') && time - (state<number>(db, 'deployment:heartbeat') || 0) < 45,
 			'Deployment worker is not ready', 503);
 		valid(!db.query("SELECT 1 FROM deployment_jobs WHERE status IN ('queued','running')").get(),
 			'Another operation is in progress', 409);
+		if (testScope) {
+			valid(scopes.includes(testScope), 'Unsupported test');
+			const report = scan(db, testScope);
+			valid(report, 'Check the selected target first', 409);
+			const pins = policy(db).pins;
+			const names = 'entries' in report
+				? report.entries.filter(row => eligible(row, pins)).map(row => row.name).sort()
+				: [];
+			const update = parseUpdate({ op: 'test', scope: testScope, scan: report.id, names });
+			valid(update.op === 'test', 'A test request is required');
+			getSelection(db, update, time);
+			const id = randomUUID();
+			insert(db, id, 'system:verification', update, time);
+			return [{ id, scope: testScope }];
+		}
 		return scopes.map(scope => {
 			const id = randomUUID();
 			insert(db, id, 'system:verification', { op: 'check', scope }, time);

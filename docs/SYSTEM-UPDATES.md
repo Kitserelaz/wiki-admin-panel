@@ -31,4 +31,6 @@ Deploy the agent, worker and panel using the standard deployment commands. Revie
 sudo /opt/bun/bun-linux-x64/bun /usr/local/libexec/cloudwiki-deployment-worker.js --check-system-updates
 ```
 
+After those checks finish, a root operator can use the same command with `--test-eligible-extensions` or `--test-core-patch` in place of `--check-system-updates`. Each of these test modes uses the latest report, honors pins and prepares a GitHub review branch. It never deploys the result, even if unattended deployment is enabled.
+
 The command returns the operation IDs. Follow them under **System updates**. If the agent or worker is offline, inspect `cloudwiki-admin-agent.service` and `cloudwiki-deployment-worker.service`. Interrupted deployments are never replayed blindly. Verify the live revision and backup status before resubmitting.

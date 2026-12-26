@@ -87,7 +87,7 @@ export function extensionReport(report: AuditReport, targets: Targets, base: str
 		if (name) seen.add(name);
 		return { name: name ?? row.name, version: row.localVersion, installed: pin?.commit ?? row.installedCommit,
 			channel: pin?.branch ?? pin?.tag, ref, commit, disposition: row.disposition, reason: row.reason.slice(0, 400),
-			hold, repository: repository && publicRepo.test(repository) ? repository : undefined, patched: !!pin?.local_changes?.length };
+			hold, repository: repository && publicRepo.test(repository) ? repository : undefined, patched: !!pin?.local_changes?.length || !!(pin?.commit && !row.installedCommit && source?.baseline === pin.commit && source?.baselineKind === 'source port') };
 	});
 	return { id, base, checked, installed, entries, diagnostics: report.diagnostics.slice(0, 10).map(d => d.slice(0, 300)) };
 }
