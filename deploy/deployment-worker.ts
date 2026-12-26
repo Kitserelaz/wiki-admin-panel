@@ -1,6 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { createSign, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, chownSync, lstatSync, readdirSync, renameSync, symlinkSync, readlinkSync, unlinkSync, rmSync, statSync } from 'node:fs';
+import { enqueueChecks, scheduleUpdate } from './update-store.ts';
+import { UpdateWorker } from './update-worker.ts';
 import { spawn } from 'node:child_process';
 import { initializeDeployments, state, saveState, job, jobs } from './deployment-store.ts';
 import type { Application, DeploymentJob, DeploymentRequest, DeploymentSummary, Update, Release } from '../src/lib/deployments.ts';
@@ -297,9 +299,27 @@ async function farmWorkflow(current: DeploymentJob) {
 	}
 	throw new Error('Workflow is still pending or its outcome is uncertain. Inspect GitHub before retrying.');
 }
+const updater = new UpdateWorker(db, {
+	overview: () => farm('overview'),
+	api: async (path, method, body) => github('/repos/' + repositories.mediawiki + '/' + path, await installationToken(), method, body),
+	run, log, detail, stopping: () => stopping,
+	readBackup: () => JSON.parse(readFileSync('/var/lib/cloudwiki-db-backup/last-success.json', 'utf8')),
+	async deploy(candidate, backup, id) {
+		const { commit, operation, kind, planHash, base } = candidate;
+		const output = await run(['/usr/bin/python3', '/usr/local/libexec/cloudwiki-native.py'], {
+			input: JSON.stringify({ action: 'system_update', commit, approval: { operation, kind, planHash, base, backup } }),
+			env: { ...process.env, CLOUDWIKI_GITHUB_TOKEN: await installationToken() },
+			id, timeout: 90 * 60000
+		});
+		const response = JSON.parse(output.trim().split('\n').at(-1)!);
+		if (!response.ok) throw new Error('Native release was not confirmed. Inspect the deployment output.');
+		return response.result;
+	}
+});
 async function executeJob(current: DeploymentJob, bootstrap = false) {
 	const request = current.request;
-	if (current.action === 'check_updates') return { message: 'Update information refreshed', ...await checkUpdates(current.application) };
+	if (current.action === 'system_update') return updater.execute(current);
+	if (current.action === 'check_updates') return { ...await checkUpdates(current.application), message: 'Update information refreshed' };
 	if (current.application === 'panel') {
 		// flock remains outside the worker for the complete activation transaction.
 		if (current.action === 'deploy') return await buildPanel(current, bootstrap);
@@ -349,7 +369,11 @@ async function finishJob(current: DeploymentJob, bootstrap = false) {
 				detail(current.id, { requiresReconcile: true, commit: saved.commit, review: current.request.review, files: current.request.files });
 			}
 		}
-		const message = redact(cause instanceof Error ? cause.message : 'Deployment operation failed');
+		let message = redact(cause instanceof Error ? cause.message : 'Deployment operation failed');
+		if (current.action === 'system_update' && job(db, current.id)?.detail?.activationAttempted) {
+			detail(current.id, { requiresReconcile: true });
+			message += ' Verify GitHub main and the live checkout before retrying.';
+		}
 		log(current.id, message + '\n');
 		db.query("UPDATE deployment_jobs SET status='failed',finished=?,result=? WHERE id=?").run(now(), message, current.id);
 	}
@@ -404,6 +428,11 @@ function cleanup() {
 async function main() {
 	if (process.getuid?.() !== 0) throw new Error('Deployment worker requires root');
 	mkdirSync(releases, { recursive: true, mode: 0o755 });
+	if (process.argv.includes('--check-system-updates')) {
+		if (!existsSync('/etc/cloudwiki/runtime.json')) throw new Error('A native farm is required');
+		console.info(JSON.stringify(enqueueChecks(db)));
+		return;
+	}
 	if (process.argv.includes('--begin-install')) {
 		db.transaction(() => {
 			const restarts = db.query("SELECT COUNT(*) AS n FROM operations WHERE status IN ('queued','running')").get() as { n: number };
@@ -437,8 +466,13 @@ async function main() {
 	setInterval(() => saveState(db, 'deployment:heartbeat', now()), 10000).unref();
 	await refreshSummary();
 	let lastRefresh = Date.now();
+	let lastSchedule = 0;
 	while (!stopping) {
 		saveState(db, 'deployment:heartbeat', now());
+		if (Date.now() - lastSchedule >= 15000 && existsSync('/etc/cloudwiki/runtime.json')) {
+			scheduleUpdate(db);
+			lastSchedule = Date.now();
+		}
 		const next = db.transaction(() => {
 			if (state(db, 'deployment:maintenance')) return null;
 			const restarts = db.query("SELECT COUNT(*) AS n FROM operations WHERE status IN ('queued','running')").get() as { n: number };

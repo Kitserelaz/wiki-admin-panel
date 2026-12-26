@@ -45,6 +45,10 @@ Run the agent installer again after changing the production service inventory. T
 
 Functional acceptance scenarios are documented in `docs/ACCEPTANCE.md` and remain unexecuted.
 
+## System updates
+
+The [System updates guide](docs/SYSTEM-UPDATES.md) covers manual and scheduled MediaWiki core and extension checks, per-extension pins, isolated tests, verified AWS backups, guarded deployment and code rollback. Both schedules default to manual. Install the matching native controller and update the agent, deployment worker and panel together.
+
 ## Extension audits
 
 The Audit Extensions tab runs the MediaWiki checkout's `scripts/audit-extension-updates.ts` in the on-demand `cloudwiki-extension-audit.service`. The audit uses the compatibility target modeled by the script and saves the latest successful report across panel restarts. Operators can start a fresh audit and filter the results by status.

@@ -1,5 +1,6 @@
 /** Root-owned host agent. Only its Unix socket is reachable by the panel. */
 import { Database } from 'bun:sqlite';
+import { enqueueUpdate, snapshot as updateSnapshot } from './update-store.ts';
 import { domainAgeReport } from './domain-age.ts';
 import { auditSnapshot, auditUnit } from './extension-audit.ts';
 import { initializeDeployments, state as deploymentState, jobs as deploymentJobs, job as deploymentJob, enqueueDeployment, DeploymentError } from './deployment-store.ts';
@@ -274,6 +275,16 @@ const server = Bun.serve({
 		try {
 			const url = new URL(request.url);
 			const path = url.pathname;
+			if (path === '/system-updates') {
+				if (!native) throw new RequestError(503, 'System updates require the native farm');
+				if (request.method === 'GET') return Response.json(updateSnapshot(db));
+				if (request.method === 'POST') {
+					let body;
+					try { body = await request.json(); } catch { throw new RequestError(400, 'Invalid request body'); }
+					if (!body || typeof body !== 'object' || Array.isArray(body)) throw new RequestError(400, 'Invalid request body');
+					return Response.json(enqueueUpdate(db, body), { status: 202 });
+				}
+			}
 			if (path === '/audit-extensions') {
 				if (request.method === 'GET') {
 					const properties = await command(['systemctl', 'show', auditUnit, '--property=LoadState,ActiveState,Result,Job']);

@@ -18,7 +18,8 @@ function parse(line: string): FilterEvent | null {
 			(age !== null && !integer(age))) return null;
 		if (domain !== null && (typeof domain !== 'string' || domain.length > 253 || isIP(domain) ||
 			!/^(?:[a-z0-9-]{1,63}\.)+[a-z0-9-]{1,63}$/.test(domain))) return null;
-		return { at, wiki, outcome, reason, domain, age, minimum, lookups, unknown };
+		return { at, wiki, outcome: outcome as keyof typeof outcomes, reason: reason as keyof typeof reasons,
+			domain, age, minimum, lookups, unknown };
 	} catch { return null; }
 }
 

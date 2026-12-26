@@ -15,10 +15,11 @@ export type AuditMergeCheck =
 interface AuditCandidate {
 	url: string;
 	revision: { ref: string; version?: string; commit?: string };
-	source?: { behind?: number; merge?: AuditMergeCheck };
+	source?: { baseline?: string; baselineKind?: string; behind?: number; merge?: AuditMergeCheck };
 }
 
 export interface AuditEntry {
+	repository?: string;
 	name: string;
 	path?: string;
 	localVersion?: string;

@@ -105,7 +105,7 @@
 <div class="page-heading">
 	<div>
 		<h1>Audit Extensions</h1>
-		<p>Check the MediaWiki checkout for extension updates and compatibility blockers.</p>
+		<p>Check the MediaWiki checkout for extension updates and compatibility blockers. <a href="/system-updates">Manage system updates →</a></p>
 	</div>
 	<button class="run" type="button" onclick={runAudit} disabled={running || !audit || refreshFailed}>
 		{running ? 'Audit running…' : 'Run audit'}
