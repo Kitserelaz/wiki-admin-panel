@@ -20,6 +20,7 @@ export type UpdateHost = {
 	run(args: string[], options?: { timeout?: number; id?: string }): Promise<string>;
 	log(id: string, message: string): void;
 	detail(id: string, fields: Record<string, unknown>): void;
+	inspect(candidate: Candidate, id: string): Promise<{ commit: string; paths: number; preserved: number }>;
 	deploy(candidate: Candidate, backup: number, id: string): Promise<{ message: string; commit: string }>;
 	stopping(): boolean;
 	readBackup(): unknown;
@@ -84,16 +85,15 @@ export class UpdateWorker {
 		this.host.log(id, phase + '\n');
 		this.host.detail(id, { phase });
 	}
-	private async base(expected?: string, requireClean = false) {
+	private async base(expected?: string, installing = false) {
 		const live = await this.host.overview();
 		ensure(live.runtime === 'native' && live.sourceCommit && sha.test(live.sourceCommit), 'A native farm checkout is required');
-		ensure(!live.sourceEdits, 'Publish or resolve production edits before updating');
 		if (expected) ensure(live.sourceCommit === expected, 'Production changed since the check. Check again.');
-		if (requireClean) ensure(live.configuration?.status === 'clean', 'Review production configuration changes in Deployments first');
+		if (installing) ensure(live.updateConfigReady === true && !live.error, 'Review production configuration changes in Deployments first');
 		return live.sourceCommit;
 	}
-	private async verifyMain(base: string, requireClean = false) {
-		await this.base(base, requireClean);
+	private async verifyMain(base: string, installing = false) {
+		await this.base(base, installing);
 		const main = await this.host.api('commits/main');
 		ensure(main.sha === base, 'Production and GitHub main differ. Deploy or reconcile the current main revision first.');
 	}
@@ -113,7 +113,11 @@ export class UpdateWorker {
 			const properties = await this.host.run(['systemctl', 'show', auditUnit, '--property=ActiveState,Result,Job']);
 			const result = auditSnapshot(properties);
 			ensure(result.status === 'complete' && result.report, 'The extension audit did not complete');
-			report = extensionReport(result.report, targets, base, id, start, seconds());
+			const status = await this.host.run(['git', '-C', '/var/www', '-c', 'safe.directory=/var/www',
+				'-c', 'core.fsmonitor=false', '--no-optional-locks', 'status', '--porcelain=v1', '--no-renames',
+				'--untracked-files=all', '-z', '--', 'mediawiki/extensions']);
+			const edits = new Set(status.split('\0').filter(Boolean).map(line => line.slice(3)));
+			report = extensionReport(result.report, targets, base, id, start, seconds(), edits);
 		}
 		await this.base(base);
 		saveState(this.db, 'system:scan:' + scope, report);
@@ -184,6 +188,12 @@ export class UpdateWorker {
 		await this.verifyMain(candidate.base, true);
 		const latest = await this.result(candidate);
 		ensure(!latest.review && latest.commit === candidate.commit, 'Tested candidate changed. Run tests again.');
+		this.phase(id, 'Checking the tested files against production edits');
+		const inspection = await this.host.inspect(candidate, id);
+		ensure(inspection.commit === candidate.commit && Number.isSafeInteger(inspection.paths) && inspection.paths > 0,
+			'Native file checks did not confirm the tested revision');
+		this.host.log(id, `Checked ${inspection.paths} paths. Preserving ${inspection.preserved} unrelated edits.\n`);
+		allowed();
 		this.phase(id, 'Backing up MariaDB to AWS and verifying a restore');
 		const started = seconds();
 		await this.host.run(['systemctl', 'start', 'cloudwiki-mariadb-backup.service'], { timeout: 125 * 60000, id });

@@ -35,6 +35,7 @@ export type SystemJob = DeploymentJob & {
 export type UpdateSnapshot = {
 	policy: Policy; core: CoreScan | null; extensions: ExtensionScan | null; jobs: SystemJob[];
 	workerActive: boolean; maintenance: boolean; githubConfigured: boolean; source?: string; clean: boolean;
+	updateConfigReady: boolean; sourceEdits: number; configurationChanges: number;
 	next: Record<Scope, number | null>; backup?: number; current: Candidate | null;
 };
 export const testLifetime = 48 * 3600;

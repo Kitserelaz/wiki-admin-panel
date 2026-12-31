@@ -57,7 +57,7 @@ function sameChannel(branch: string | undefined, tag: string | undefined, ref: s
 	return false;
 }
 
-export function extensionReport(report: AuditReport, targets: Targets, base: string, id: string, started: number, now: number): ExtensionScan {
+export function extensionReport(report: AuditReport, targets: Targets, base: string, id: string, started: number, now: number, localEdits: ReadonlySet<string> = new Set()): ExtensionScan {
 	const installed = targets.core.version;
 	const line = 'REL' + installed.split('.').slice(0, 2).join('_');
 	const checked = Math.floor(Date.parse(report.checkedAt) / 1000);
@@ -81,6 +81,8 @@ export function extensionReport(report: AuditReport, targets: Targets, base: str
 				|| pin.commit !== baseline || commit === pin.commit) hold = 'Audited source does not match the pinned baseline';
 			else if (!sameChannel(pin.branch, pin.tag, ref, line)) hold = 'Release channel or major version needs review';
 			else if (row.coordinated?.length) hold = 'Requires a coordinated update';
+			else if ([...(source?.missingChanges ?? []), ...(source?.overlap ?? [])].some(path => localEdits.has(row.path + '/' + path)))
+				hold = 'Local edits overlap upstream changes. Review this extension before updating.';
 			else if (row.candidate?.source?.merge?.status !== 'clean') hold = 'Merge needs review';
 		}
 		if (name && seen.has(name)) throw new Error('Duplicate extension in the audit report');

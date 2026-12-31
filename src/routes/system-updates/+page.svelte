@@ -154,8 +154,10 @@
 	<div class="notice" role="alert">{failure || (snapshot?.maintenance ? 'Deployment services are being installed.' : 'The update worker is unavailable.')}</div>
 {:else if !snapshot.githubConfigured}
 	<div class="notice">Configure the deployment GitHub App to enable testing and releases.</div>
+{:else if !snapshot.updateConfigReady}
+	<div class="notice">Checks and tests are available. <a href="/deployments">Review deployment configuration</a> before installing updates.</div>
 {:else if !snapshot.clean}
-	<div class="notice">Production has source edits or configuration changes. <a href="/deployments">Review deployments</a> before installing updates.</div>
+	<div class="notice"><a href="/deployments">Review local changes</a> · {snapshot.sourceEdits} source edits · {snapshot.configurationChanges} configuration differences. Updates preserve unrelated changes. An overlapping file stops deployment.</div>
 {/if}
 {#if active}
 	<div class="progress" role="status"><span class="pulse"></span><strong>{updateTitle(active.request.update)}</strong> · {phase(active)}
@@ -283,7 +285,7 @@
 				{#if candidate}
 					<a href="{github}/compare/{candidate.base}...{candidate.commit}" target="_blank" rel="noreferrer">Diff ↗</a>
 					{#if item.status === 'succeeded' && !candidate.review && snapshot?.source === candidate.base && now - candidate.tested <= testLifetime && !candidate.names.some(name => pins.includes(name))}
-						<button class="primary" disabled={!canTest || !snapshot?.clean} onclick={() => deploy(candidate)}>Deploy tested commit</button>
+						<button class="primary" disabled={!canTest || !snapshot?.updateConfigReady} onclick={() => deploy(candidate)}>Deploy tested commit</button>
 					{/if}
 				{/if}
 				{#if item.detail?.workflowUrl}<a href={item.detail.workflowUrl} target="_blank" rel="noreferrer">Tests ↗</a>{/if}

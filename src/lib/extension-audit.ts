@@ -15,7 +15,7 @@ export type AuditMergeCheck =
 interface AuditCandidate {
 	url: string;
 	revision: { ref: string; version?: string; commit?: string };
-	source?: { baseline?: string; baselineKind?: string; behind?: number; merge?: AuditMergeCheck };
+	source?: { baseline?: string; baselineKind?: string; behind?: number; missingChanges?: string[]; overlap?: string[]; merge?: AuditMergeCheck };
 }
 
 export interface AuditEntry {

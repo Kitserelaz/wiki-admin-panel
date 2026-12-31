@@ -33,6 +33,13 @@ function report(row = entry) {
 	return { commit: sha, checkedAt: new Date(at * 1000).toISOString(), entries: [row], diagnostics: [],
 		target: { mediaWiki: '1.47.2', php: '8.5.4', releaseBranch: 'REL1_47' } } as unknown as AuditReport;
 }
+test('holds only extensions that touch an edited path', () => {
+	const row = { ...entry, candidate: { ...entry.candidate!, source: { ...entry.candidate!.source, missingChanges: ['Hook.php'] } } };
+	for (const path of ['Hook.php', 'Other.php']) {
+		const result = extensionReport(report(row), targets, sha, id, at, at, new Set([entry.path + '/' + path]));
+		expect(Boolean(result.entries[0].hold)).toBe(path === 'Hook.php');
+	}
+});
 const scan = (row = entry) => extensionReport(report(row), targets, sha, id, at, at);
 
 describe('Release and extension selection', () => {
@@ -174,7 +181,7 @@ function fixture() {
 	let current = sha;
 	let response = source();
 	const host: UpdateHost = {
-		overview: async () => ({ runtime: 'native', sourceCommit: current, sourceEdits: 0, configuration: { status: 'clean', files: [] } }),
+		overview: async () => ({ runtime: 'native', sourceCommit: current, sourceEdits: 130, updateConfigReady: true, configuration: { status: 'changed', files: [] } }),
 		api: async (path, method, body: any) => {
 			if (path === 'commits/main') return { sha };
 			if (path === 'actions/workflows/system-update.yml/dispatches' && method === 'POST') {
@@ -191,6 +198,7 @@ function fixture() {
 		run: async args => { expect(args).toEqual(['systemctl', 'start', 'cloudwiki-mariadb-backup.service']); stages.push('backup'); return ''; },
 		log() {}, detail() {}, stopping: () => false,
 		readBackup: () => marker(),
+		inspect: async input => { stages.push('inspect'); return { commit: input.commit, paths: 2, preserved: 130 }; },
 		deploy: async input => { stages.push('deploy'); current = input.commit; return { commit: input.commit, message: 'OK' }; }
 	};
 	const worker = new UpdateWorker(db, host);
@@ -237,15 +245,15 @@ describe('Tested revision and live deployment gates', () => {
 		expect(selection.commit).toBe(target);
 		expect(stages).toEqual(['dispatch']);
 		await worker.activate(selection, randomUUID(), { op: 'install', candidate: id });
-		expect(stages).toEqual(['dispatch', 'backup', 'deploy']);
+		expect(stages).toEqual(['dispatch', 'inspect', 'backup', 'deploy']);
 		expect(state(db, 'system:current')).toEqual(selection);
 	});
-	test('fails closed on drift, dirty source, moved main, changed approval or missing backup', async () => {
+	test('fails closed on drift, overlapping edits, moved main, changed approval or missing backup', async () => {
 		for (const failure of ['drift', 'dirty', 'main', 'policy', 'backup', 'review']) {
 			const { worker, host, db, stages } = fixture();
 			const current = await host.overview();
-			if (failure === 'drift') host.overview = async () => ({ ...current, configuration: { status: 'changed', files: [] } });
-			if (failure === 'dirty') host.overview = async () => ({ ...current, sourceEdits: 1 });
+			if (failure === 'drift') host.overview = async () => ({ ...current, updateConfigReady: false, configuration: { status: 'changed', files: [] } });
+			if (failure === 'dirty') host.inspect = async () => { throw new Error('Local edits overlap'); };
 			const api = host.api;
 			if (failure === 'main') host.api = (path, ...rest) => path === 'commits/main' && stages.includes('backup') ? Promise.resolve({ sha: target }) : api(path, ...rest);
 			if (failure === 'backup') host.readBackup = () => marker(at - 90000);
@@ -268,12 +276,12 @@ describe('Tested revision and live deployment gates', () => {
 		const selected = enqueueUpdate(db, request(check, id), now());
 		selected.request.update = { op: 'scheduled', scope, revision: 1, window: true };
 		await worker.execute(selected);
-		expect(stages).toEqual(['dispatch', 'backup', 'deploy']);
+		expect(stages).toEqual(['dispatch', 'inspect', 'backup', 'deploy']);
 		await worker.execute(selected);
-		expect(stages).toHaveLength(3);
+		expect(stages).toHaveLength(4);
 		enqueueUpdate(db, config({ revision: 1 }), now());
 		await worker.execute(selected);
-		expect(stages).toHaveLength(3);
+		expect(stages).toHaveLength(4);
 		expect(job(db, id)?.actor).toBe(actor);
 	});
 });

@@ -199,6 +199,9 @@ export function snapshot(db: Database, time = now()): UpdateSnapshot {
 	return {
 		policy: policy(db), core: scan<CoreScan>(db, 'core'), extensions: scan<ExtensionScan>(db, 'extensions'),
 		jobs: rows.map(r => job(db, r.id) as SystemJob), next: { core: next(db, 'core'), extensions: next(db, 'extensions') },
+		updateConfigReady: summary?.mediawiki.updateConfigReady === true && !summary.mediawiki.error,
+		sourceEdits: summary?.mediawiki.sourceEdits ?? 0,
+		configurationChanges: summary?.mediawiki.configuration?.files.length ?? 0,
 		source: summary?.mediawiki.sourceCommit, clean: summary?.mediawiki.configuration?.status === 'clean' && !summary.mediawiki.sourceEdits && !summary.mediawiki.error,
 		workerActive: time - (state<number>(db, 'deployment:heartbeat') || 0) < 45, maintenance: !!state(db, 'deployment:maintenance'),
 		githubConfigured: !!summary?.githubConfigured, current: currentUpdate(db), backup: state<number>(db, 'system:backup') ?? undefined

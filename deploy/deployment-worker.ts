@@ -304,6 +304,17 @@ const updater = new UpdateWorker(db, {
 	api: async (path, method, body) => github('/repos/' + repositories.mediawiki + '/' + path, await installationToken(), method, body),
 	run, log, detail, stopping: () => stopping,
 	readBackup: () => JSON.parse(readFileSync('/var/lib/cloudwiki-db-backup/last-success.json', 'utf8')),
+	async inspect(candidate, id) {
+		const { commit, operation, kind, planHash, base } = candidate;
+		const output = await run(['/usr/bin/python3', '/usr/local/libexec/cloudwiki-native.py'], {
+			input: JSON.stringify({ action: 'inspect_update', commit, approval: { operation, kind, planHash, base } }),
+			env: { ...process.env, CLOUDWIKI_GITHUB_TOKEN: await installationToken() },
+			id, timeout: 10 * 60000
+		});
+		const response = JSON.parse(output.trim().split('\n').at(-1)!);
+		if (!response.ok) throw new Error('Native file checks failed. Inspect the deployment output.');
+		return response.result;
+	},
 	async deploy(candidate, backup, id) {
 		const { commit, operation, kind, planHash, base } = candidate;
 		const output = await run(['/usr/bin/python3', '/usr/local/libexec/cloudwiki-native.py'], {
