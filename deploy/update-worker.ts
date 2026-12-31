@@ -4,10 +4,10 @@ import { readFileSync } from 'node:fs';
 import type { Database } from 'bun:sqlite';
 import { auditSnapshot, auditUnit } from './extension-audit.ts';
 import { job, state, saveState } from './deployment-store.ts';
-import { currentUpdate, getSelection, policy, quarantine, retryScan, scan, tested } from './update-store.ts';
+import { currentUpdate, getSelection, policy, quarantine, retrySeconds, retryUpdate, scan, tested } from './update-store.ts';
 import { checkCore, extensionReport, sha, type Targets } from './update-sources.ts';
 import type { DeploymentJob, DeploymentSummary } from '../src/lib/deployments.ts';
-import { eligible, type Candidate, type CoreScan, type ExtensionScan, type Scope, type WorkerRequest } from '../src/lib/system-updates.ts';
+import { testLifetime, eligible, type Candidate, type CoreScan, type ExtensionScan, type Scope, type WorkerRequest } from '../src/lib/system-updates.ts';
 
 const repository = 'Kitserelaz/mediawiki-www';
 const workflow = 'system-update.yml';
@@ -22,7 +22,7 @@ export type UpdateHost = {
 	log(id: string, message: string): void;
 	detail(id: string, fields: Record<string, unknown>): void;
 	inspect(candidate: Candidate, id: string): Promise<{ commit: string; paths: number; preserved: number }>;
-	deploy(candidate: Candidate, backup: number, id: string): Promise<{ message: string; commit: string }>;
+	deploy(candidate: Candidate, backup: number, id: string, resumePublished?: boolean): Promise<{ message: string; commit: string }>;
 	stopping(): boolean;
 	readBackup(): unknown;
 };
@@ -62,10 +62,14 @@ export function backupTime(marker: any, start: number, now: number) {
 
 type ExtensionPlan = Extract<Plan, { kind: 'extensions' }>;
 type Scheduled = Extract<WorkerRequest, { op: 'scheduled' }>;
-export function transientScanFailure(error: unknown) {
+class PendingConfirmation extends Error {}
+
+export function transientUpdateFailure(error: unknown) {
 	if (!(error instanceof Error)) return false;
 	const code = (error as NodeJS.ErrnoException).code;
-	return error.name === 'TimeoutError' || /^(EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EPIPE)$/.test(code ?? '')
+	return error instanceof PendingConfirmation
+		|| /^(Production and GitHub main differ|Update scan was superseded|GitHub request failed \((408|429|5\d\d)\)|Workflow \d+ ended with (failure|timed_out|startup_failure|stale)\.)/.test(error.message)
+		|| error.name === 'TimeoutError' || /^(EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EPIPE)$/.test(code ?? '')
 		|| /^(Host command (failed|timed out|could not start)|The extension audit did not complete|Audit was incomplete or belongs to another source revision|Production changed since the check|MediaWiki release check failed \((408|429|5\d\d)\))/.test(error.message);
 }
 
@@ -136,10 +140,10 @@ export class UpdateWorker {
 		if (installing) ensure(live.updateConfigReady === true && !live.error, 'Review production configuration changes in Deployments first');
 		return live.sourceCommit;
 	}
-	private async verifyMain(base: string, installing = false) {
+	private async verifyMain(base: string, installing = false, expectedMain = base) {
 		await this.base(base, installing);
 		const main = await this.host.api('commits/main');
-		ensure(main.sha === base, 'Production and GitHub main differ. Deploy or reconcile the current main revision first.');
+		ensure(main.sha === expectedMain, 'Production and GitHub main differ. Deploy or reconcile the current main revision first.');
 	}
 	async check(scope: Scope, id: string) {
 		const base = await this.base();
@@ -168,11 +172,24 @@ export class UpdateWorker {
 		return report;
 	}
 
+	// Workflow reads are repeatable. Exhaust these reads on the same run so
+	// an unavailable status endpoint never creates a second workflow.
+	private async readWorkflow<T>(read: () => Promise<T>): Promise<T> {
+		for (let attempt = 0; ; attempt++) {
+			try { return await read(); }
+			catch (error) {
+				if (!transientUpdateFailure(error) || this.host.stopping()) throw error;
+				if (attempt === retrySeconds.length) throw new Error('Could not confirm the original workflow after four retries');
+				await this.pause(retrySeconds[attempt] * 1000);
+			}
+		}
+	}
+
 	private async result(expected: Pick<Candidate, 'operation' | 'base' | 'kind' | 'planHash' | 'runId'>): Promise<{ commit: string; review: boolean }> {
 		const path = 'actions/runs/' + expected.runId;
-		const run = await this.host.api(path);
-		const jobs = await this.host.api(path + '/jobs?filter=latest&per_page=100');
-		const source = await this.host.api('commits/cloudwiki/update-' + expected.operation);
+		const run = await this.readWorkflow(() => this.host.api(path));
+		const jobs = await this.readWorkflow(() => this.host.api(path + '/jobs?filter=latest&per_page=100'));
+		const source = await this.readWorkflow(() => this.host.api('commits/cloudwiki/update-' + expected.operation));
 		return verifyResult(run, jobs.jobs, source, expected);
 	}
 
@@ -191,22 +208,44 @@ export class UpdateWorker {
 			this.phase(id, 'Reconnecting to the original test run');
 		} else {
 			this.phase(id, 'Requesting an isolated build from ' + plan.base.slice(0, 12));
-			this.host.detail(id, { planHash, base: plan.base });
-			const reply = await this.host.api(`actions/workflows/${workflow}/dispatches`, 'POST',
-				{ ref: 'main', inputs: { operation, plan: raw, mode } });
+			this.host.detail(id, { planHash, base: plan.base, dispatchPending: true });
+			// A lost POST response can mean GitHub already queued the workflow.
+			// Recover its identity with reads instead of repeating the dispatch.
+			let reply;
+			try {
+				reply = await this.host.api(`actions/workflows/${workflow}/dispatches`, 'POST',
+					{ ref: 'main', inputs: { operation, plan: raw, mode } });
+			} catch (error) {
+				if (!transientUpdateFailure(error) || (error instanceof Error && error.message.startsWith('GitHub request failed (429)'))) throw error;
+			}
 			runId = reply?.workflow_run_id;
+			if (!Number.isSafeInteger(runId) || runId <= 0) {
+				this.phase(id, 'Confirming the original workflow dispatch');
+				for (const delay of retrySeconds) {
+					if (delay) await this.pause(delay * 1000);
+					if (this.host.stopping()) break;
+					try {
+						const listing = await this.host.api(`actions/workflows/${workflow}/runs?event=workflow_dispatch&branch=main&head_sha=${plan.base}&per_page=100`);
+						const matching = listing.workflow_runs.filter((r: any) => r.display_title === 'System update ' + operation);
+						if (matching.length !== 1) continue;
+						verifyRun(matching[0], matching[0].id, operation, plan.base);
+						runId = matching[0].id;
+						break;
+					} catch (error) { if (!transientUpdateFailure(error)) throw error; }
+				}
+			}
 			ensure(Number.isSafeInteger(runId) && runId > 0, 'Workflow dispatch was not confirmed. Inspect GitHub Actions before retrying.');
 			const workflowUrl = `https://github.com/${repository}/actions/runs/${runId}`;
-			this.host.detail(id, { workflowRunId: runId, workflowUrl });
+			this.host.detail(id, { workflowRunId: runId, workflowUrl, dispatchPending: false });
 			this.host.log(id, mode + ' ' + workflowUrl + '\n');
 		}
 		const expected = { operation, base: plan.base, runId, planHash };
 		const deadline = Date.now() + 145 * 60000;
 		let previous = '';
 		while (Date.now() < deadline && !this.host.stopping()) {
-			const { run, phase } = await this.observe(runId, operation, plan.base, id);
+			const { run, phase } = await this.readWorkflow(() => this.observe(runId, operation, plan.base, id));
 			if (run.status === 'completed') {
-				const { jobs } = await this.host.api(`actions/runs/${runId}/jobs?filter=latest&per_page=100`);
+				const { jobs } = await this.readWorkflow(() => this.host.api(`actions/runs/${runId}/jobs?filter=latest&per_page=100`));
 				if (run.conclusion === 'failure' && failedRevisionStep(jobs, runId)) {
 					const baselineRequired = jobs.some((j: any) => j.run_id === runId && j.conclusion === 'failure'
 						&& j.name !== 'prepare' && !j.steps?.some((step: any) => step.name === 'Confirm selected extension registration failure' && step.conclusion === 'success'));
@@ -299,7 +338,7 @@ export class UpdateWorker {
 		return null;
 	}
 
-	async activate(candidate: Candidate, id: string, request: WorkerRequest) {
+	async activate(candidate: Candidate, id: string, request: WorkerRequest, resumePublished = false) {
 		ensure(!candidate.review, 'A maintenance review is required');
 		const allowed = () => {
 			const settings = policy(this.db);
@@ -309,7 +348,11 @@ export class UpdateWorker {
 			ensure(!this.host.stopping(), 'Deployment worker is stopping');
 		};
 		allowed();
-		await this.verifyMain(candidate.base, true);
+		if (request.op === 'scheduled') {
+			request.prepared = candidate;
+			this.host.detail(id, { retryState: { ...request } });
+		}
+		await this.verifyMain(candidate.base, true, resumePublished ? candidate.commit : candidate.base);
 		const latest = await this.result(candidate);
 		ensure(!latest.review && latest.commit === candidate.commit, 'Tested candidate changed. Run tests again.');
 		this.phase(id, 'Checking the tested files against production edits');
@@ -321,25 +364,36 @@ export class UpdateWorker {
 		const current = job(this.db, id);
 		const window = request.op === 'scheduled' && request.window && current
 			? Math.floor((request.cycleStarted ?? current.started ?? current.created) / 3600) : null;
-		const receipt = state<{ window: number; created: number }>(this.db, 'system:window-backup');
+		const receipt = state<{ window: number; created?: number; started?: number }>(this.db, 'system:window-backup');
 		let backup: number;
-		if (window !== null && receipt?.window === window) {
+		if (window !== null && receipt?.window === window && receipt.created !== undefined) {
 			this.phase(id, 'Verifying the AWS backup from this update window');
 			backup = backupTime(this.host.readBackup(), receipt.created, seconds());
 			ensure(backup === receipt.created, 'The backup changed during this window. Check the restore record.');
 		} else {
-			this.phase(id, 'Backing up MariaDB to AWS and verifying a restore');
-			const started = seconds();
-			await this.host.run(['systemctl', 'start', 'cloudwiki-mariadb-backup.service'], { timeout: 125 * 60000, id });
-			backup = backupTime(this.host.readBackup(), started, seconds());
+			let started = window !== null && receipt?.window === window ? receipt.started : undefined;
+			if (started === undefined) {
+				this.phase(id, 'Backing up MariaDB to AWS and verifying a restore');
+				started = seconds();
+				if (window !== null) saveState(this.db, 'system:window-backup', { window, started });
+				await this.host.run(['systemctl', 'start', 'cloudwiki-mariadb-backup.service'], { timeout: 125 * 60000, id });
+			} else this.phase(id, 'Rechecking the outstanding AWS restore record');
+			try {
+				backup = backupTime(this.host.readBackup(), started, seconds());
+			} catch (error) {
+				if (window === null) throw error;
+				throw new PendingConfirmation('Waiting for a verified AWS backup from this update window');
+			}
 			if (window !== null) saveState(this.db, 'system:window-backup', { window, created: backup });
 		}
 		saveState(this.db, 'system:backup', backup);
-		await this.verifyMain(candidate.base, true);
+		await this.verifyMain(candidate.base, true, resumePublished ? candidate.commit : candidate.base);
 		allowed();
 		this.phase(id, 'Publishing the tested commit and checking the live farm');
-		this.host.detail(id, { backup, commit: candidate.commit, activationAttempted: true });
-		const result = await this.host.deploy(candidate, backup, id);
+		if (request.op === 'scheduled') request.publication = seconds();
+		this.host.detail(id, { backup, commit: candidate.commit, activationAttempted: true,
+			...(request.op === 'scheduled' ? { retryState: { ...request } } : {}) });
+		const result = await this.host.deploy(candidate, backup, id, resumePublished);
 		ensure(result.commit === candidate.commit, 'Unexpected native deployment result. Reconcile production and main.');
 		await this.base(candidate.commit, true);
 		saveState(this.db, 'system:current', candidate);
@@ -347,7 +401,79 @@ export class UpdateWorker {
 		return { message: 'Deployed tested update after verified backup', commit: candidate.commit, activated: candidate };
 	}
 
+	// A lost response after the native controller starts is not proof it failed.
+	// Resume only a known native failure, or confirm the exact completed release.
+	private async reconcile(id: string, request: Scheduled, candidate: Candidate) {
+		this.phase(id, 'Checking the previous publication against GitHub and the live farm');
+		const live = await this.host.overview();
+		const main = await this.host.api('commits/main');
+		const progress = live.progress as (typeof live.progress & { updated_at?: number });
+		if (progress?.commit === candidate.commit && live.sourceCommit === candidate.commit
+			&& main.sha === candidate.commit && live.lastSuccess === candidate.commit && !live.error
+			&& progress.status === 'success' && progress.stage === 'complete') {
+			saveState(this.db, 'system:current', candidate);
+			this.phase(id, 'Confirmed the previously deployed revision');
+			return { message: 'Confirmed existing deployment', commit: candidate.commit, activated: candidate };
+		}
+		if (progress?.commit === candidate.commit && progress.status === 'failed'
+			&& ['preparation_failed', 'activation_failed', 'recovered'].includes(progress.stage)
+			&& (progress.updated_at ?? 0) >= request.publication!
+			&& main.sha === candidate.commit && live.sourceCommit === candidate.base && !live.error) {
+			ensure(seconds() - candidate.tested <= testLifetime, 'Published candidate has expired');
+			this.phase(id, 'Retrying activation of the already published commit');
+			return this.activate(candidate, id, request, true);
+		}
+		if (progress?.commit === candidate.commit && progress.status === 'failed'
+			&& progress.stage === 'preparation_failed' && (progress.updated_at ?? 0) >= request.publication!
+			&& live.sourceCommit === main.sha && main.sha === candidate.base && !live.error) {
+			delete request.publication;
+			this.host.detail(id, { retryState: { ...request } });
+			return;
+		}
+		throw new PendingConfirmation('Publication is unconfirmed. Verify the native release and GitHub main.');
+	}
+
 	async execute(current: DeploymentJob) {
+		const input = current.request.update;
+		if (input?.op !== 'scheduled') return this.attempt(current);
+		const request = { ...input };
+		ensure(current.application === 'mediawiki', 'Invalid scheduled application');
+		try {
+			if (request.revision !== policy(this.db).revision) return { message: 'Settings changed', skipped: true };
+			if (request.prepared) {
+				const candidate = request.prepared;
+				ensure(request.window && candidate.kind === request.scope && policy(this.db)[request.scope] === 'deploy',
+					'Automatic deployment is no longer authorized');
+				if (request.publication) {
+					const result = await this.reconcile(current.id, request, candidate);
+					if (result) return result;
+				}
+				const age = seconds() - candidate.tested;
+				if (age >= 0 && age <= testLifetime && await this.base() === candidate.base) {
+					return await this.activate(candidate, current.id, request);
+				}
+				delete request.prepared;
+				this.phase(current.id, 'Refreshing the scan and tests for the current checkout');
+			}
+			return await this.attempt({ ...current, request: { ...current.request, update: request } });
+		} catch (error) {
+			if (!request.publication && !transientUpdateFailure(error)) throw error;
+			const retry = retryUpdate(this.db, request, current.started ?? current.created);
+			if (!retry) {
+				if (request.publication) this.host.detail(current.id, { requiresReconcile: true });
+				throw error;
+			}
+			const when = retry.delay ? 'in ' + retry.delay / 60 + ' min' : 'immediately';
+			const action = request.publication ? 'Confirm publication' : request.prepared ? 'Recheck tested release' : 'Refresh scan';
+			const message = action + ' · Retry ' + retry.attempt + '/4 ' + when;
+			this.host.log(current.id, (error instanceof Error ? error.message : 'Update interrupted') + '\n');
+			this.phase(current.id, message);
+			this.host.detail(current.id, { retryAt: retry.due });
+			return { message, skipped: true };
+		}
+	}
+
+	private async attempt(current: DeploymentJob) {
 		const request = current.request.update;
 		const id = current.id;
 		ensure(request && current.application === 'mediawiki', 'Missing update request');
@@ -361,20 +487,7 @@ export class UpdateWorker {
 		else {
 			ensure(request.op === 'check' || request.op === 'scheduled', 'Invalid worker operation');
 			if (request.op === 'scheduled' && request.revision !== policy(this.db).revision) return { message: 'Settings changed', skipped: true };
-			let checked: CoreScan | ExtensionScan;
-			try {
-				checked = await this.check(request.scope, id);
-			} catch (error) {
-				if (request.op !== 'scheduled' || this.host.stopping() || !transientScanFailure(error)) throw error;
-				const retry = retryScan(this.db, request, current.started ?? current.created);
-				if (!retry) throw error;
-				const when = retry.delay ? 'in ' + retry.delay / 60 + ' min' : 'immediately';
-				const message = 'Scan interrupted. Retry ' + retry.attempt + '/4 ' + when;
-				this.host.log(id, (error as Error).message + '\n');
-				this.phase(id, message);
-				this.host.detail(id, { retryAt: retry.due });
-				return { message, skipped: true };
-			}
+			const checked = await this.check(request.scope, id);
 			const report = scan(this.db, request.scope);
 			ensure(report && report.id === checked.id, 'Update scan was superseded');
 			const settings = policy(this.db);
@@ -394,9 +507,12 @@ export class UpdateWorker {
 			if (names.length) this.phase(id, `Testing ${names.length} frozen extension revisions together`);
 			const key = 'system:attempt:' + request.scope;
 			const fingerprint = digest(JSON.stringify([request.revision, plan]));
-			if (state(this.db, key) === fingerprint) {
+			if (state(this.db, key) === fingerprint && request.fingerprint !== fingerprint) {
 				return { message: 'Already tested or attempted. Inspect history to retry manually.', skipped: true };
 			}
+			request.fingerprint = fingerprint;
+			if (plan.kind === 'extensions') request.remaining = plan.extensions.map(({ name, commit }) => ({ name, commit }));
+			this.host.detail(id, { retryState: { ...request } });
 			saveState(this.db, key, fingerprint);
 		}
 		const candidate = request.op === 'scheduled' && plan.kind === 'extensions'

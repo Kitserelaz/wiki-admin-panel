@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { initializeDeployments, job, saveState, state } from '../deploy/deployment-store.ts';
-import { retryScan, nextDaily, resumeTest, enqueueChecks, enqueueUpdate, getSelection, parseUpdate, policy, scheduleUpdate, snapshot, tested } from '../deploy/update-store.ts';
+import { retryUpdate, nextDaily, resumeTest, enqueueChecks, enqueueUpdate, getSelection, parseUpdate, policy, scheduleUpdate, snapshot, tested } from '../deploy/update-store.ts';
 import { extensionReport, latestRelease } from '../deploy/update-sources.ts';
 import { backupTime, UpdateWorker, verifyResult, verifyRun, type UpdateHost } from '../deploy/update-worker.ts';
 import { initialPolicy, testLifetime, type Candidate, type Policy, type UpdateRequest } from '../src/lib/system-updates.ts';
@@ -289,6 +289,20 @@ describe('Tested revision and live deployment gates', () => {
 describe('GitHub dispatch propagation and reconnection', () => {
 	const plan = { kind: scope, base: sha, extensions: [{ name: 'Example', ref: 'REL1_47', commit: target }] };
 	const hash = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+	test('finds the original workflow after a lost dispatch response without another POST', async () => {
+		const { db, host, stages } = fixture();
+		const api = host.api;
+		host.api = async (path, method, body) => {
+			if (path.includes('/runs?event=')) return { workflow_runs: [run] };
+			const result = await api(path, method, body);
+			if (method === 'POST') throw Object.assign(Error('lost response'), { code: 'ECONNRESET' });
+			return result;
+		};
+		const worker = new UpdateWorker(db, host, async () => {});
+		await worker.prepare(plan, id);
+		expect(stages).toEqual(['dispatch']);
+	});
+
 	test('waits for metadata before trusting a run without dispatching twice', async () => {
 		const { host, db, stages } = fixture();
 		const api = host.api;
@@ -465,18 +479,84 @@ describe('Adaptive automatic updates', () => {
 		expect(snapshot(db).extensions!.entries[0].quarantine).toBeUndefined();
 	});
 
-	test('a failed backup or infrastructure cancellation stops the queue without a revision hold', async () => {
-		for (const failure of ['backup', 'cancelled']) {
-			const { worker, host, db, selected, stages } = queue();
-			if (failure === 'backup') host.readBackup = () => null;
-			else {
-				const api = host.api;
-				host.api = (path, ...rest) => path === 'actions/runs/14' ? Promise.resolve({ ...run, conclusion: 'cancelled' }) : api(path, ...rest);
-			}
-			await expect(worker.execute(selected)).rejects.toThrow();
-			expect(stages).not.toContain('deploy');
-			expect(state(db, 'system:continuation')).toBeNull();
-			expect(snapshot(db).extensions!.entries[0].quarantine).toBeUndefined();
+	function nextRetry(env: ReturnType<typeof queue>) {
+		const pending = state<{ request: Parameters<typeof retryUpdate>[1] }>(env.db, 'system:retry:extensions')!;
+		saveState(env.db, 'system:retry:extensions', null);
+		return { ...env.selected, request: { ...env.selected.request, update: pending.request } };
+	}
+
+	test('lost restore response rechecks the original receipt without dispatch or upload', async () => {
+		const env = queue();
+		const { worker, host, selected, stages } = env;
+		host.readBackup = () => null;
+		expect(await worker.execute(selected)).toMatchObject({ skipped: true });
+		host.readBackup = () => marker();
+		await worker.execute(nextRetry(env));
+		expect(stages).toEqual(['dispatch', 'inspect', 'backup', 'inspect', 'deploy']);
+	});
+
+	test('cancelled workflow does not retry or quarantine', async () => {
+		const { worker, host, db, selected } = queue();
+		const api = host.api;
+		host.api = (path, ...rest) => path === 'actions/runs/14' ? Promise.resolve({ ...run, conclusion: 'cancelled' }) : api(path, ...rest);
+		await expect(worker.execute(selected)).rejects.toThrow();
+		expect(state(db, 'system:retry:extensions')).toBeNull();
+		expect(snapshot(db).extensions!.entries[0].quarantine).toBeUndefined();
+	});
+
+	test('a failed runner can retry the same fingerprint while preserving the frozen queue', async () => {
+		const env = queue();
+		const { worker, host, selected, stages } = env;
+		const api = host.api;
+		host.api = (path, ...rest) => path === 'actions/runs/14' ? Promise.resolve({ ...run, conclusion: 'timed_out' }) : api(path, ...rest);
+		expect(await worker.execute(selected)).toMatchObject({ skipped: true });
+		host.api = api;
+		const retry = nextRetry(env);
+		expect(retry.request.update.remaining?.map(item => item.name)).toEqual(['Example', 'Second']);
+		await worker.execute(retry);
+		expect(stages).toEqual(['dispatch', 'dispatch', 'inspect', 'backup', 'deploy']);
+	});
+
+	test('a checkout change after testing invalidates the candidate before another inspection', async () => {
+		const env = queue();
+		const { worker, host, selected, stages } = env;
+		const old = await host.overview();
+		host.overview = async () => stages.includes('dispatch') ? { ...old, sourceCommit: 'e'.repeat(40) } : old;
+		expect(await worker.execute(selected)).toMatchObject({ skipped: true });
+		const retry = nextRetry(env);
+		expect(retry.request.update.prepared?.commit).toBe(target);
+		let scans = 0;
+		worker.check = async () => { scans++; throw Error('Host command failed'); };
+		await worker.execute(retry);
+		expect(scans).toBe(1);
+		expect(stages).toEqual(['dispatch']);
+	});
+
+	test('lost publication response checks exact success, recovery and ambiguous outcomes', async () => {
+		for (const outcome of ['success', 'recovered', 'unknown', 'preparation_failed']) {
+			const env = queue();
+			const { worker, host, selected, stages } = env;
+			const old = await host.overview();
+			const api = host.api;
+			const deploy = host.deploy;
+			host.deploy = async () => { throw Error('lost reply'); };
+			expect(await worker.execute(selected)).toMatchObject({ skipped: true });
+			const retry = nextRetry(env);
+			const remote = outcome === 'preparation_failed' ? sha : target;
+			const live = outcome === 'success' ? target : sha;
+			const progress = { status: outcome === 'success' ? 'success' : 'failed', stage: outcome === 'success' ? 'complete' : outcome,
+				commit: target, updated_at: now() };
+			host.overview = async () => stages.includes('deploy') ? { ...old, sourceCommit: target }
+				: { ...old, sourceCommit: live, lastSuccess: live, progress };
+			host.api = (path, ...rest) => path === 'commits/main' ? Promise.resolve({ sha: remote }) : api(path, ...rest);
+			host.deploy = async (...args) => {
+				expect(args[3]).toBe(outcome === 'recovered');
+				return deploy(...args);
+			};
+			await worker.execute(retry);
+			expect(stages.filter(s => s === 'backup')).toHaveLength(1);
+			expect(stages.includes('deploy')).toBe(['recovered', 'preparation_failed'].includes(outcome));
+			expect(!!state(env.db, 'system:current')).toBe(outcome !== 'unknown');
 		}
 	});
 
@@ -502,10 +582,10 @@ describe('Scheduled scan retries', () => {
 		enqueueUpdate(db, config({ extensions: 'deploy' }), at);
 		saveState(db, 'system:next:extensions', at + 86400);
 		const original = { op: 'scheduled' as const, scope, revision: 1, window: true, remaining: [{ name: 'Example', commit: target }] };
-		let input: Parameters<typeof retryScan>[1] = original;
+		let input: Parameters<typeof retryUpdate>[1] = original;
 		let time = at;
 		for (const [i, delay] of [0, 60, 300, 900].entries()) {
-			expect(retryScan(db, input, time, time)).toEqual({ due: time + delay, delay, attempt: i + 1 });
+			expect(retryUpdate(db, input, time, time)).toEqual({ due: time + delay, delay, attempt: i + 1 });
 			time += delay;
 			expect(scheduleUpdate(db, time - 1)).toBeUndefined();
 			expect(scheduleUpdate(db, time)).toBe(scope);
@@ -517,7 +597,7 @@ describe('Scheduled scan retries', () => {
 			expect(scheduleUpdate(db, time)).toBeUndefined();
 			time += 240;
 		}
-		expect(retryScan(db, input, time, time)).toBeUndefined();
+		expect(retryUpdate(db, input, time, time)).toBeUndefined();
 	});
 	test('a failed audit retries without publication, but a policy change cancels it', async () => {
 		const { worker, stages, db } = fixture();

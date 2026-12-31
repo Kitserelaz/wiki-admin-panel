@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createSign, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync, mkdirSync, chmodSync, chownSync, lstatSync, readdirSync, renameSync, symlinkSync, readlinkSync, unlinkSync, rmSync, statSync } from 'node:fs';
-import { enqueueChecks, resumeTest, scheduleUpdate } from './update-store.ts';
+import { enqueueChecks, resumeTest, retryUpdate, scheduleUpdate } from './update-store.ts';
 import { UpdateWorker } from './update-worker.ts';
 import { spawn } from 'node:child_process';
 import { initializeDeployments, state, saveState, job, jobs } from './deployment-store.ts';
@@ -315,10 +315,10 @@ const updater = new UpdateWorker(db, {
 		if (!response.ok) throw new Error('Native file checks failed. Inspect the deployment output.');
 		return response.result;
 	},
-	async deploy(candidate, backup, id) {
+	async deploy(candidate, backup, id, resumePublished) {
 		const { commit, operation, kind, planHash, base } = candidate;
 		const output = await run(['/usr/bin/python3', '/usr/local/libexec/cloudwiki-native.py'], {
-			input: JSON.stringify({ action: 'system_update', commit, approval: { operation, kind, planHash, base, backup } }),
+			input: JSON.stringify({ action: 'system_update', commit, approval: { operation, kind, planHash, base, backup, resumePublished } }),
 			env: { ...process.env, CLOUDWIKI_GITHUB_TOKEN: await installationToken() },
 			id, timeout: 90 * 60000
 		});
@@ -402,6 +402,22 @@ async function recover() {
 	}
 	for (const current of db.query("SELECT id FROM deployment_jobs WHERE status='running'").all() as { id: string }[]) {
 		const operation = job(db, current.id)!;
+		const input = operation.request.update;
+		if (operation.action === 'system_update' && input?.op === 'scheduled') {
+			const checkpoint = operation.detail?.retryState as typeof input | undefined;
+			// Never guess at a legacy or incomplete publication checkpoint.
+			if (!operation.detail?.dispatchPending && (!operation.detail?.activationAttempted || checkpoint?.publication) &&
+				(!operation.detail?.workflowRunId || checkpoint?.prepared)) {
+				const retry = db.transaction(() => {
+					const pending = state(db, 'system:retry:' + input.scope);
+					if (!pending && !retryUpdate(db, checkpoint ?? input, operation.started ?? operation.created)) return false;
+					db.query("UPDATE deployment_jobs SET status='skipped',finished=?,result='Interrupted scheduled update. Retry pending.' WHERE id=?")
+						.run(now(), operation.id);
+					return true;
+				}).immediate();
+				if (retry) continue;
+			}
+		}
 		if (operation.application === 'mediawiki' && ['deploy', 'rollback'].includes(operation.action) && operation.detail?.dispatchAttempted) {
 			db.query("UPDATE deployment_jobs SET status='queued' WHERE id=?").run(current.id);
 		} else {

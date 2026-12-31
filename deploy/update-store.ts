@@ -34,16 +34,15 @@ export function scan<T extends CoreScan | ExtensionScan>(db: Database, scope: Sc
 }
 
 type Scheduled = Extract<WorkerRequest, { op: 'scheduled' }>;
-const retrySeconds = [0, 60, 300, 900];
-type ScanRetry = { due: number; request: Scheduled };
+export const retrySeconds = [0, 60, 300, 900];
+type UpdateRetry = { due: number; request: Scheduled };
 
-// This is called only before preparing any candidate. Keep the original policy,
-// window and optional frozen queue, but never reuse a report from a failed scan.
-export function retryScan(db: Database, request: Scheduled, started: number, time = now()) {
+// Keep one bounded retry budget and the original backup window across stages.
+export function retryUpdate(db: Database, request: Scheduled, started: number, time = now()) {
 	const attempt = request.retry ?? 0;
 	const settings = policy(db);
 	if (attempt >= retrySeconds.length || settings.revision !== request.revision || settings[request.scope] === 'off') return;
-	const pending: ScanRetry = {
+	const pending: UpdateRetry = {
 		due: time + retrySeconds[attempt],
 		request: { ...request, cycleStarted: request.cycleStarted ?? started, retry: attempt + 1 }
 	};
@@ -231,7 +230,7 @@ export function scheduleUpdate(db: Database, time = now()) {
 		if (state(db, 'deployment:maintenance') || db.query("SELECT 1 FROM deployment_jobs WHERE status IN ('queued','running')").get()) return;
 		for (const scope of scopes) {
 			const key = 'system:retry:' + scope;
-			const retry = state<ScanRetry>(db, key);
+			const retry = state<UpdateRetry>(db, key);
 			if (!retry) continue;
 			if (retry.request.revision !== settings.revision || settings[scope] === 'off' || time - retry.due >= 3600) {
 				saveState(db, key, null);
