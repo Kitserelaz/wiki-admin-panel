@@ -53,4 +53,4 @@ For system updates, the native controller compares the tested commit with the li
 
 The five most recent local edit backups are private under the deployment state directory in `update-edits/`. Each includes a status manifest, the staged patch and a tar archive of local files. Online recovery reverses the tested change while preserving unrelated edits.
 
-Only modifications to existing files listed in `ADVISORY_CONFIG` in the native controller can remain pending during system updates. These cover selected Caddy, portal and auxiliary service files. Missing files, new configuration and deployment service changes still block installation. Regular deployments retain their clean checkout and configuration requirements.
+Core and extension updates can proceed with added, changed or missing native configuration files. The panel reports these differences and leaves the accepted baseline unchanged. Regular deployments still require a clean checkout and matching configuration.
