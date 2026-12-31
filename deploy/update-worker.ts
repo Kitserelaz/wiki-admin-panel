@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import type { Database } from 'bun:sqlite';
 import { auditSnapshot, auditUnit } from './extension-audit.ts';
 import { job, state, saveState } from './deployment-store.ts';
-import { currentUpdate, getSelection, policy, quarantine, scan, tested } from './update-store.ts';
+import { currentUpdate, getSelection, policy, quarantine, retryScan, scan, tested } from './update-store.ts';
 import { checkCore, extensionReport, sha, type Targets } from './update-sources.ts';
 import type { DeploymentJob, DeploymentSummary } from '../src/lib/deployments.ts';
 import { eligible, type Candidate, type CoreScan, type ExtensionScan, type Scope, type WorkerRequest } from '../src/lib/system-updates.ts';
@@ -62,6 +62,13 @@ export function backupTime(marker: any, start: number, now: number) {
 
 type ExtensionPlan = Extract<Plan, { kind: 'extensions' }>;
 type Scheduled = Extract<WorkerRequest, { op: 'scheduled' }>;
+export function transientScanFailure(error: unknown) {
+	if (!(error instanceof Error)) return false;
+	const code = (error as NodeJS.ErrnoException).code;
+	return error.name === 'TimeoutError' || /^(EAI_AGAIN|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EPIPE)$/.test(code ?? '')
+		|| /^(Host command (failed|timed out|could not start)|The extension audit did not complete|Audit was incomplete or belongs to another source revision|Production changed since the check|MediaWiki release check failed \((408|429|5\d\d)\))/.test(error.message);
+}
+
 type Diagnostic = 'probe' | 'integration' | 'catalogue' | 'full-probe';
 const integrationStep = 'Test ManageWiki, search, import and local repairs on disposable databases';
 function diagnosticFor(jobs: any[], runId: number): Diagnostic {
@@ -313,7 +320,7 @@ export class UpdateWorker {
 		allowed();
 		const current = job(this.db, id);
 		const window = request.op === 'scheduled' && request.window && current
-			? Math.floor((current.started ?? current.created) / 3600) : null;
+			? Math.floor((request.cycleStarted ?? current.started ?? current.created) / 3600) : null;
 		const receipt = state<{ window: number; created: number }>(this.db, 'system:window-backup');
 		let backup: number;
 		if (window !== null && receipt?.window === window) {
@@ -354,7 +361,20 @@ export class UpdateWorker {
 		else {
 			ensure(request.op === 'check' || request.op === 'scheduled', 'Invalid worker operation');
 			if (request.op === 'scheduled' && request.revision !== policy(this.db).revision) return { message: 'Settings changed', skipped: true };
-			const checked = await this.check(request.scope, id);
+			let checked: CoreScan | ExtensionScan;
+			try {
+				checked = await this.check(request.scope, id);
+			} catch (error) {
+				if (request.op !== 'scheduled' || this.host.stopping() || !transientScanFailure(error)) throw error;
+				const retry = retryScan(this.db, request, current.started ?? current.created);
+				if (!retry) throw error;
+				const when = retry.delay ? 'in ' + retry.delay / 60 + ' min' : 'immediately';
+				const message = 'Scan interrupted. Retry ' + retry.attempt + '/4 ' + when;
+				this.host.log(id, (error as Error).message + '\n');
+				this.phase(id, message);
+				this.host.detail(id, { retryAt: retry.due });
+				return { message, skipped: true };
+			}
 			const report = scan(this.db, request.scope);
 			ensure(report && report.id === checked.id, 'Update scan was superseded');
 			const settings = policy(this.db);

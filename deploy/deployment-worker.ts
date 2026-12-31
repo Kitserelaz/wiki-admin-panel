@@ -484,11 +484,15 @@ async function main() {
 	setInterval(() => saveState(db, 'deployment:heartbeat', now()), 10000).unref();
 	await refreshSummary();
 	let lastRefresh = Date.now();
-	let lastSchedule = 0;
+	let nextSchedule = 0;
 	while (!stopping) {
-		if (Date.now() - lastSchedule >= 15000 && existsSync('/etc/cloudwiki/runtime.json')) {
+		if (Date.now() >= nextSchedule && existsSync('/etc/cloudwiki/runtime.json')) {
 			scheduleUpdate(db);
-			lastSchedule = Date.now();
+			nextSchedule = Date.now() + 15000;
+			for (const scope of ['core', 'extensions']) {
+				const retry = state<{ due: number }>(db, 'system:retry:' + scope);
+				if (retry && retry.due > now()) nextSchedule = Math.min(nextSchedule, retry.due * 1000);
+			}
 		}
 		const next = db.transaction(() => {
 			if (state(db, 'deployment:maintenance')) return null;
@@ -505,6 +509,7 @@ async function main() {
 				catch { db.query("UPDATE deployment_jobs SET status='failed',finished=?,result='Panel worker interrupted or another panel deployment holds the lock. Inspect current state before retrying.' WHERE id=? AND status='running'").run(now(), next.id); }
 				await refreshSummary();
 			} else await finishJob(next);
+			nextSchedule = 0;
 			cleanup();
 		}
 		if (Date.now() - lastRefresh > 30000) { await refreshSummary(); cleanup(); lastRefresh = Date.now(); }

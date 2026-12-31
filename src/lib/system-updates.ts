@@ -23,7 +23,7 @@ export type UpdateRequest =
 	| { op: 'test'; scope: Scope; scan: string; names: string[] }
 	| { op: 'install' | 'revert'; candidate: string }
 	| { op: 'policy'; policy: Policy };
-export type WorkerRequest = UpdateRequest | { op: 'scheduled'; scope: Scope; revision: number; window: boolean; remaining?: { name: string; commit: string }[] };
+export type WorkerRequest = UpdateRequest | { op: 'scheduled'; scope: Scope; revision: number; window: boolean; retry?: number; cycleStarted?: number; remaining?: { name: string; commit: string }[] };
 export type Candidate = {
 	operation: string; base: string; kind: Scope | 'revert'; commit: string; planHash: string;
 	runId: number; review: boolean; names: string[]; version?: string; tested: number;
