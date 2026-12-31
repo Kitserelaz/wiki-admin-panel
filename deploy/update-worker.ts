@@ -1,9 +1,10 @@
-import { createHash } from 'node:crypto';
+import { adaptiveSelection, type Held, type Outcome } from './adaptive-updates.ts';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { Database } from 'bun:sqlite';
 import { auditSnapshot, auditUnit } from './extension-audit.ts';
 import { job, state, saveState } from './deployment-store.ts';
-import { continueUpdates, currentUpdate, getSelection, policy, quarantine, scan, tested } from './update-store.ts';
+import { currentUpdate, getSelection, policy, quarantine, scan, tested } from './update-store.ts';
 import { checkCore, extensionReport, sha, type Targets } from './update-sources.ts';
 import type { DeploymentJob, DeploymentSummary } from '../src/lib/deployments.ts';
 import { eligible, type Candidate, type CoreScan, type ExtensionScan, type Scope, type WorkerRequest } from '../src/lib/system-updates.ts';
@@ -59,20 +60,27 @@ export function backupTime(marker: any, start: number, now: number) {
 	return marker.created as number;
 }
 
-class RevisionFailure extends Error {}
+type ExtensionPlan = Extract<Plan, { kind: 'extensions' }>;
+type Scheduled = Extract<WorkerRequest, { op: 'scheduled' }>;
+class RevisionFailure extends Error {
+	constructor(readonly outcome: Outcome, readonly baselineRequired = false) {
+		super(`Selection ${outcome.verdict} in workflow ${outcome.runId}.`);
+	}
+}
 
 export function failedRevisionStep(jobs: any[], runId: number) {
 	return jobs.some(item => {
 		if (item.run_id !== runId || item.conclusion !== 'failure') return false;
 		const step = (name: string, conclusion = 'failure') =>
 			item.steps?.some((s: any) => s.name === name && s.conclusion === conclusion);
-		if (item.name === 'prepare') return step('Verify upstream sources and preserve farm patches');
+		if (item.name === 'prepare') return step('Verify upstream sources and preserve farm patches')
+			&& step('Confirm revision preparation failure', 'success');
 		if (!/^Test [a-f0-9]{40} \((online|review)\)$/.test(item.name)) return false;
 		// Registration checks cover the entire farm. A failure elsewhere must
 		// pause the queue instead of quarantining every subsequent revision.
 		if (step('Check registration and skin rendering'))
 			return step('Confirm selected extension registration failure', 'success');
-		return step('Verify the exact candidate') || step('Build the PHP runtime and check syntax')
+		return step('Validate checkout and farm tests') || step('Check PHP syntax')
 			|| step('Test ManageWiki, search, import and local repairs on disposable databases');
 	});
 }
@@ -82,7 +90,7 @@ export class UpdateWorker {
 
 	// Dispatch can return an ID before Actions has populated the title and
 	// branch metadata. Only retry reads. Never issue another dispatch on error.
-	private async observe(runId: number, operation: string, base: string) {
+	private async observe(runId: number, operation: string, base: string, id: string) {
 		for (let attempt = 0; ; attempt++) {
 			try {
 				const run = await this.host.api('actions/runs/' + runId);
@@ -94,7 +102,7 @@ export class UpdateWorker {
 				return { run, phase: stage || running?.name || 'Waiting for the isolated runner' };
 			} catch (cause) {
 				if (attempt >= 6 || this.host.stopping()) throw cause;
-				if (!attempt) this.phase(operation, 'Waiting for GitHub to confirm the workflow identity and status');
+				if (!attempt) this.phase(id, 'Waiting for GitHub to confirm the workflow identity and status');
 				await this.pause(5000);
 			}
 		}
@@ -150,13 +158,13 @@ export class UpdateWorker {
 		return verifyResult(run, jobs.jobs, source, expected);
 	}
 
-	async prepare(plan: Plan, id: string) {
-		ensure(plan.kind !== 'extensions' || plan.extensions.length === 1, 'Update one extension at a time');
+	private async workflowRun(plan: Plan | { kind: 'verify'; base: string }, id: string, mode: 'release' | 'auto' | 'probe') {
+		const operation = mode === 'probe' ? randomUUID() : id;
 		await this.verifyMain(plan.base);
 		const raw = JSON.stringify(plan);
 		ensure(Buffer.byteLength(raw) <= 60000, 'Select a smaller batch');
 		const planHash = digest(raw);
-		const saved = job(this.db, id)?.detail;
+		const saved = mode === 'release' ? job(this.db, id)?.detail : undefined;
 		let runId: number;
 		if (saved?.workflowRunId !== undefined) {
 			ensure(saved.base === plan.base && saved.planHash === planHash && typeof saved.workflowRunId === 'number'
@@ -167,41 +175,102 @@ export class UpdateWorker {
 			this.phase(id, 'Requesting an isolated build from ' + plan.base.slice(0, 12));
 			this.host.detail(id, { planHash, base: plan.base });
 			const reply = await this.host.api(`actions/workflows/${workflow}/dispatches`, 'POST',
-				{ ref: 'main', inputs: { operation: id, plan: raw } });
+				{ ref: 'main', inputs: { operation, plan: raw, mode } });
 			runId = reply?.workflow_run_id;
 			ensure(Number.isSafeInteger(runId) && runId > 0, 'Workflow dispatch was not confirmed. Inspect GitHub Actions before retrying.');
 			const workflowUrl = `https://github.com/${repository}/actions/runs/${runId}`;
 			this.host.detail(id, { workflowRunId: runId, workflowUrl });
+			this.host.log(id, mode + ' ' + workflowUrl + '\n');
 		}
-		const expected = { operation: id, base: plan.base, kind: plan.kind, runId, planHash };
+		const expected = { operation, base: plan.base, runId, planHash };
 		const deadline = Date.now() + 145 * 60000;
 		let previous = '';
 		while (Date.now() < deadline && !this.host.stopping()) {
-			const { run, phase } = await this.observe(runId, id, plan.base);
+			const { run, phase } = await this.observe(runId, operation, plan.base, id);
 			if (run.status === 'completed') {
-				const target = plan.kind === 'core' ? { name: 'MediaWiki', revision: plan.version }
-					: plan.kind === 'extensions' ? { name: plan.extensions[0].name, revision: plan.extensions[0].commit } : null;
-				if (target && plan.kind !== 'revert' && run.conclusion === 'failure') {
-					const { jobs } = await this.host.api(`actions/runs/${runId}/jobs?filter=latest&per_page=100`);
-					if (failedRevisionStep(jobs, runId)) {
-						quarantine(this.db, plan.kind, target.name, target.revision, runId);
-						throw new RevisionFailure(`Quarantined ${target.name} ${target.revision}. Review workflow ${runId}.`);
-					}
+				const { jobs } = await this.host.api(`actions/runs/${runId}/jobs?filter=latest&per_page=100`);
+				if (run.conclusion === 'failure' && failedRevisionStep(jobs, runId)) {
+					const baselineRequired = jobs.some((j: any) => j.run_id === runId && j.conclusion === 'failure'
+						&& j.name !== 'prepare' && !j.steps?.some((step: any) => step.name === 'Confirm selected extension registration failure' && step.conclusion === 'success'));
+					throw new RevisionFailure({ verdict: 'failed', runId }, baselineRequired);
 				}
-				ensure(run.conclusion === 'success', `Update testing ended with ${run.conclusion}. Review the workflow log. Production is unchanged.`);
-				const checked = await this.result(expected);
-				if (target && plan.kind !== 'revert') quarantine(this.db, plan.kind, target.name, target.revision, null);
-				const candidate: Candidate = { ...expected, ...checked, tested: seconds(),
-					names: plan.kind === 'extensions' ? plan.extensions.map(change => change.name) : [],
-					version: plan.kind === 'core' ? plan.version : undefined };
-				this.host.detail(id, { candidate, commit: candidate.commit });
-				this.phase(id, checked.review ? 'Testing passed. Manual review is required.' : 'Isolated tests passed');
-				return candidate;
+				ensure(run.conclusion === 'success', `Workflow ${runId} ended with ${run.conclusion}. Check shared infrastructure. Production is unchanged.`);
+				const passed: string[] = jobs.filter((j: any) => j.conclusion === 'success' && j.run_id === runId).map((j: any) => j.name);
+				const gate = passed.map(name => /^Test [a-f0-9]{40} \((online|review|verify)\)$/.exec(name)?.[1]).find(Boolean);
+				ensure(passed.includes('prepare') && gate && (plan.kind === 'verify') === (gate === 'verify'),
+					'Missing successful candidate checks');
+				if (mode !== 'release' && gate === 'review') throw new RevisionFailure({ verdict: 'review', runId });
+				return expected;
 			}
 			if (phase && previous !== phase) { this.phase(id, phase); previous = phase; }
 			await this.pause(15000);
 		}
 		throw new Error('Testing was interrupted. Production has not been changed. Inspect the workflow before retrying.');
+	}
+
+	async prepare(plan: Plan, id: string, mode: 'release' | 'auto' = 'release'): Promise<Candidate> {
+		const target = plan.kind === 'core' ? { scope: plan.kind, name: 'MediaWiki', revision: plan.version }
+			: plan.kind === 'extensions' && plan.extensions.length === 1
+				? { scope: plan.kind, name: plan.extensions[0].name, revision: plan.extensions[0].commit } : null;
+		const result = await this.workflowRun(plan, id, mode).catch(error => {
+			if (mode === 'release' && target && error instanceof RevisionFailure && !error.baselineRequired)
+				quarantine(this.db, target.scope, target.name, target.revision, error.outcome.runId);
+			throw error;
+		});
+		const expected = { ...result, kind: plan.kind };
+		const checked = await this.result(expected);
+		if (target) quarantine(this.db, target.scope, target.name, target.revision, null);
+		const candidate: Candidate = { ...expected, ...checked, tested: seconds(),
+			names: plan.kind === 'extensions' ? plan.extensions.map(change => change.name) : [],
+			version: plan.kind === 'core' ? plan.version : undefined };
+		this.host.detail(id, { candidate, commit: candidate.commit });
+		this.phase(id, checked.review ? 'Testing passed. Manual review is required.' : 'Isolated tests passed');
+		return candidate;
+	}
+
+	private async adaptive(plan: ExtensionPlan, id: string, request: Scheduled) {
+		const held: Held[] = [];
+		let baselinePassed = false;
+		const allowed = () => {
+			const settings = policy(this.db);
+			ensure(!this.host.stopping() && request.revision === settings.revision
+				&& ['deploy', 'test'].includes(settings.extensions), 'Adaptive cycle stopped because settings changed or the worker is stopping');
+		};
+		const rejection = async (error: unknown) => {
+			if (!(error instanceof RevisionFailure)) throw error;
+			if (error.baselineRequired && !baselinePassed) {
+				allowed();
+				this.phase(id, 'Checking the unchanged farm before attributing a test failure');
+				await this.workflowRun({ kind: 'verify', base: plan.base }, id, 'probe');
+				baselinePassed = true;
+			}
+			allowed();
+			return error.outcome;
+		};
+		let initial: Outcome;
+		allowed();
+		try {
+			return await this.prepare(plan, id, 'auto');
+		} catch (error) {
+			initial = await rejection(error);
+		}
+		const survivors = await adaptiveSelection(plan.extensions, initial, async extensions => {
+			allowed();
+			this.phase(id, 'Checking subgroup of ' + extensions.length + ' · ' + extensions.map(e => e.name).join(', '));
+			try {
+				const { runId } = await this.workflowRun({ ...plan, extensions }, id, 'probe');
+				return { verdict: 'pass', runId };
+			} catch (error) { return rejection(error); }
+		}, (item, hold) => {
+			if (hold.reason === 'failed') quarantine(this.db, 'extensions', item.name, item.commit, hold.runId);
+			held.push(hold);
+			this.host.detail(id, { held });
+			this.phase(id, `Held ${item.name} (${hold.reason}) · workflow ${hold.runId}`);
+		});
+		if (!survivors.length) return null;
+		allowed();
+		this.phase(id, `Final validation of ${survivors.length} extensions together`);
+		return this.prepare({ ...plan, extensions: survivors }, id, 'auto');
 	}
 
 	async activate(candidate: Candidate, id: string, request: WorkerRequest) {
@@ -246,7 +315,6 @@ export class UpdateWorker {
 		ensure(request && current.application === 'mediawiki', 'Missing update request');
 		if (request.op === 'install') return this.activate(tested(this.db, request.candidate, seconds()), id, request);
 		let plan: Plan;
-		let remaining: { name: string; commit: string }[] = [];
 		if (request.op === 'revert') {
 			const active = currentUpdate(this.db);
 			ensure(active?.operation === request.candidate && active.kind !== 'revert', 'The last update has changed');
@@ -263,8 +331,7 @@ export class UpdateWorker {
 			const eligibleRows = 'entries' in report ? report.entries.filter(item => eligible(item, settings.pins) && item.commit)
 				.map(item => ({ name: item.name, commit: item.commit! })).sort((a, b) => a.name.localeCompare(b.name)) : [];
 			const choices = queue ? queue.filter(next => eligibleRows.some(row => row.name === next.name && row.commit === next.commit)) : eligibleRows;
-			const names = choices.slice(0, 1).map(row => row.name);
-			remaining = choices.slice(1);
+			const names = choices.map(row => row.name);
 			const available = 'entries' in report ? !!names.length : report.installed !== report.available;
 			const message = 'entries' in report ? `${report.entries.length} extensions checked, ${choices.length} eligible` :
 				available ? 'MediaWiki ' + report.available + ' is available' : `MediaWiki ${report.installed} is current on this release line`;
@@ -273,31 +340,19 @@ export class UpdateWorker {
 			if (request.op === 'check' || !available || settings.revision !== request.revision
 				|| !['test', 'deploy'].includes(settings[request.scope]) || !request.window) return { message };
 			plan = getSelection(this.db, { op: 'test', scope: request.scope, scan: report.id, names }, seconds());
-			if (names.length) this.phase(id, `Updating ${names[0]} individually, ${remaining.length} remaining`);
+			if (names.length) this.phase(id, `Testing ${names.length} frozen extension revisions together`);
 			const key = 'system:attempt:' + request.scope;
 			const fingerprint = digest(JSON.stringify([request.revision, plan]));
 			if (state(this.db, key) === fingerprint) {
-				continueUpdates(this.db, request, remaining);
 				return { message: 'Already tested or attempted. Inspect history to retry manually.', skipped: true };
 			}
 			saveState(this.db, key, fingerprint);
 		}
-		let candidate: Candidate;
-		try {
-			candidate = await this.prepare(plan, id);
-		} catch (error) {
-			if (request.op === 'scheduled' && error instanceof RevisionFailure) continueUpdates(this.db, request, remaining);
-			throw error;
-		}
-		if (request.op === 'scheduled') {
-			// Never continue automatically after uncertain publication, backup or live health failures.
-			if (policy(this.db)[request.scope] === 'deploy' && !candidate.review) {
-				const result = await this.activate(candidate, id, request);
-				continueUpdates(this.db, request, remaining);
-				return result;
-			}
-			continueUpdates(this.db, request, remaining);
-		}
+		const candidate = request.op === 'scheduled' && plan.kind === 'extensions'
+			? await this.adaptive(plan, id, request) : await this.prepare(plan, id);
+		if (!candidate) return { message: 'No extensions passed. Inspect the held revisions.', skipped: true };
+		if (request.op === 'scheduled' && policy(this.db)[request.scope] === 'deploy' && !candidate.review)
+			return this.activate(candidate, id, request);
 		return { message: candidate.review ? 'Tests passed. Review maintenance or dependency changes in GitHub.' : 'Tests passed. Ready to deploy.', candidate };
 	}
 }

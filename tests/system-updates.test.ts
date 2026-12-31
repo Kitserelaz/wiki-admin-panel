@@ -338,7 +338,7 @@ describe('GitHub dispatch propagation and reconnection', () => {
 	});
 });
 
-describe('Sequential automatic updates', () => {
+describe('Adaptive automatic updates', () => {
 	function queue() {
 		const env = fixture();
 		const { worker, host, db } = env;
@@ -360,17 +360,11 @@ describe('Sequential automatic updates', () => {
 		return { ...env, selected, report, dispatched };
 	}
 
-	test('one deployment, one backup and one persisted continuation with fresh audit', async () => {
+	test('one deployment and backup for a passing batch', async () => {
 		const { worker, db, selected, stages, dispatched } = queue();
 		await worker.execute(selected);
-		expect(dispatched).toEqual([['Example']]);
+		expect(dispatched).toEqual([['Example', 'Second']]);
 		expect(stages).toEqual(['dispatch', 'inspect', 'backup', 'deploy']);
-		expect(scheduleUpdate(db)).toBeUndefined();
-		db.query("UPDATE deployment_jobs SET status='succeeded' WHERE id=?").run(id);
-		expect(scheduleUpdate(db)).toBe(scope);
-		const next = snapshot(db).jobs[0];
-		expect(next.request.update).toEqual({ op: 'scheduled', scope, window: true, revision: 1,
-			remaining: [{ name: 'Second', commit: 'd'.repeat(40) }] });
 		expect(state(db, 'system:continuation')).toBeNull();
 		expect(() => parseUpdate({ op: 'test', scope, scan: id, names: ['Example', 'Second'] })).toThrow();
 	});
@@ -378,17 +372,32 @@ describe('Sequential automatic updates', () => {
 	test('failed version stays quarantined on rescan, clears on retest and never catches another commit', async () => {
 		const { worker, host, db, selected, report, stages } = queue();
 		const api = host.api;
-		host.api = async (path, ...rest) => {
-			if (path === 'actions/runs/14') return { ...run, conclusion: 'failure' };
-			if (path.includes('/jobs?')) return { jobs: [{ name: 'prepare', run_id: 14, conclusion: 'failure',
-				steps: [{ name: 'Verify upstream sources and preserve farm patches', conclusion: 'failure' }] }] };
-			return api(path, ...rest);
+		let operation = id;
+		let failed = false;
+		let probe = false;
+		host.api = async (path, method, body: any) => {
+			if (method === 'POST') {
+				operation = body.inputs.operation;
+				probe = body.inputs.mode === 'probe';
+				failed = body.inputs.plan.includes('Example');
+				if (probe) {
+					expect(operation).not.toBe(id);
+					stages.push('probe');
+					return { workflow_run_id: 14 };
+				}
+			}
+			if (path === 'actions/runs/14') return { ...run, display_title: 'System update ' + operation, conclusion: failed ? 'failure' : 'success' };
+			if (path.includes('/jobs?') && failed) return { jobs: [{ name: 'prepare', run_id: 14, conclusion: 'failure',
+				steps: [{ name: 'Verify upstream sources and preserve farm patches', conclusion: 'failure' },
+					{ name: 'Confirm revision preparation failure', conclusion: 'success' }] }] };
+			if (path.includes('/jobs?') && probe) return { jobs: jobs.slice(0, 2) };
+			return api(path, method, body);
 		};
-		await expect(worker.execute(selected)).rejects.toThrow('Quarantined Example');
-		expect(stages).toEqual(['dispatch']);
+		await worker.execute(selected);
+		expect(stages).toEqual(['dispatch', 'probe', 'probe', 'dispatch', 'inspect', 'backup', 'deploy']);
 		expect(snapshot(db).extensions!.entries[0].quarantine).toBe(14);
 		expect(snapshot(db).extensions!.entries[1].quarantine).toBeUndefined();
-		expect(state<any>(db, 'system:continuation').remaining[0].name).toBe('Second');
+		expect(state(db, 'system:continuation')).toBeNull();
 		report.entries[0].commit = 'e'.repeat(40);
 		await worker.check(scope, id);
 		expect(snapshot(db).extensions!.entries[0].quarantine).toBeUndefined();
@@ -396,6 +405,8 @@ describe('Sequential automatic updates', () => {
 		await worker.check(scope, id);
 		expect(snapshot(db).extensions!.entries[0].quarantine).toBe(14);
 		host.api = api;
+		// Model a manual retest after reverting the successful deployment.
+		host.overview = fixture().host.overview;
 		selected.request.update = { op: 'test', scope, scan: report.id, names: ['Example'] };
 		await worker.execute(selected);
 		expect(snapshot(db).extensions!.entries[0].quarantine).toBeUndefined();

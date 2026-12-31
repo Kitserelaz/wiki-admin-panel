@@ -85,7 +85,8 @@ export function getSelection(db: Database, request: Extract<WorkerRequest, { op:
 		valid(row && eligible({ ...row, quarantine: undefined }, pins) && row.commit && row.ref, name + ' is pinned or ineligible. Check again.', 409);
 		return { name, ref: row.ref, commit: row.commit };
 	});
-	valid(request.scope === 'extensions' && extensions.length === 1, 'No eligible updates', 409);
+	valid(request.scope === 'extensions' && extensions.length > 0 && extensions.length <= 350
+		&& new Set(request.names).size === extensions.length, 'No eligible updates', 409);
 	return { kind: 'extensions' as const, base: report.base, extensions };
 }
 
@@ -95,7 +96,9 @@ export function tested(db: Database, id: string, time: number) {
 	valid(item?.action === 'system_update' && item.status === 'succeeded' && candidate?.operation === id
 		&& !candidate.review && time >= candidate.tested && time - candidate.tested <= testLifetime,
 		'This test has expired, failed or requires manual review', 409);
-	valid(candidate.kind !== 'extensions' || candidate.names.length === 1, 'Test extensions individually', 409);
+	valid(candidate.kind !== 'extensions' || (candidate.names.length > 0 && candidate.names.length <= 350
+		&& new Set(candidate.names).size === candidate.names.length
+		&& (candidate.names.length === 1 || item.request.update?.op === 'scheduled')), 'Invalid tested selection', 409);
 	valid(!candidate.names.some(name => policy(db).pins.includes(name)), 'A selected extension is pinned', 409);
 	return candidate;
 }

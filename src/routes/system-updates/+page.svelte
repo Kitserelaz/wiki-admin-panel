@@ -201,7 +201,7 @@
 		{#if snapshot?.next.extensions}<p>Next check · {time(snapshot.next.extensions)}</p>{/if}
 		<footer>
 			<button onclick={() => check('extensions')} disabled={busy}>Check extensions</button>
-			{#if ready.length}<small>Automatic updates run one extension at a time.</small>{/if}
+			{#if ready.length}<small>Automatic updates test eligible revisions together, split failing groups and deploy passing revisions once.</small>{/if}
 			<a href="/audit-extensions">Full audit →</a>
 		</footer>
 	</section>
@@ -283,10 +283,13 @@
 			<div class="actions">
 				{#if candidate}
 					<a href="{github}/compare/{candidate.base}...{candidate.commit}" target="_blank" rel="noreferrer">Diff ↗</a>
-					{#if item.status === 'succeeded' && !candidate.review && candidate.names.length <= 1 && snapshot?.source === candidate.base && now - candidate.tested <= testLifetime && !candidate.names.some(name => pins.includes(name))}
+					{#if item.status === 'succeeded' && !candidate.review && snapshot?.source === candidate.base && now - candidate.tested <= testLifetime && !candidate.names.some(name => pins.includes(name))}
 						<button class="primary" disabled={!canTest || !snapshot?.updateConfigReady} onclick={() => deploy(candidate)}>Deploy tested commit</button>
 					{/if}
 				{/if}
+				{#each item.detail?.held ?? [] as hold}
+					<a href={github + '/actions/runs/' + hold.runId}>{hold.name} · {hold.reason} ↗</a>
+				{/each}
 				{#if item.detail?.workflowUrl}<a href={item.detail.workflowUrl} target="_blank" rel="noreferrer">Tests ↗</a>{/if}
 				{#if request.op !== 'policy'}<button onclick={() => toggleLog(item.id)} aria-expanded={logId === item.id}>{logId === item.id ? 'Hide log' : 'Log'}</button>{/if}
 			</div>

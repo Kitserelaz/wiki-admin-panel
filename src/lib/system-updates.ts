@@ -30,7 +30,7 @@ export type Candidate = {
 };
 export type SystemJob = DeploymentJob & {
 	request: { update: WorkerRequest };
-	detail: (NonNullable<DeploymentJob['detail']> & { candidate?: Candidate; activated?: Candidate }) | null;
+	detail: (NonNullable<DeploymentJob['detail']> & { candidate?: Candidate; activated?: Candidate; held?: { name: string; reason: string; runId: number }[] }) | null;
 };
 export type UpdateSnapshot = {
 	policy: Policy; core: CoreScan | null; extensions: ExtensionScan | null; jobs: SystemJob[];
