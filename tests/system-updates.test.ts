@@ -337,3 +337,97 @@ describe('GitHub dispatch propagation and reconnection', () => {
 		expect(policy(db)).toEqual(initialPolicy);
 	});
 });
+
+describe('Sequential automatic updates', () => {
+	function queue() {
+		const env = fixture();
+		const { worker, host, db } = env;
+		enqueueUpdate(db, config({ extensions: 'deploy' }), now());
+		const report = { ...scan(), checked: now() };
+		report.entries.push({ ...report.entries[0], name: 'Second', commit: 'd'.repeat(40) });
+		worker.check = async () => {
+			saveState(db, 'system:scan:extensions', report);
+			return report;
+		};
+		const selected = enqueueUpdate(db, request(check, id), now());
+		selected.request.update = { op: 'scheduled', scope, revision: 1, window: true };
+		const api = host.api;
+		const dispatched: string[][] = [];
+		host.api = (path, method, body: any) => {
+			if (method === 'POST') dispatched.push(JSON.parse(body.inputs.plan).extensions.map((e: any) => e.name));
+			return api(path, method, body);
+		};
+		return { ...env, selected, report, dispatched };
+	}
+
+	test('one deployment, one backup and one persisted continuation with fresh audit', async () => {
+		const { worker, db, selected, stages, dispatched } = queue();
+		await worker.execute(selected);
+		expect(dispatched).toEqual([['Example']]);
+		expect(stages).toEqual(['dispatch', 'inspect', 'backup', 'deploy']);
+		expect(scheduleUpdate(db)).toBeUndefined();
+		db.query("UPDATE deployment_jobs SET status='succeeded' WHERE id=?").run(id);
+		expect(scheduleUpdate(db)).toBe(scope);
+		const next = snapshot(db).jobs[0];
+		expect(next.request.update).toEqual({ op: 'scheduled', scope, window: true, revision: 1,
+			remaining: [{ name: 'Second', commit: 'd'.repeat(40) }] });
+		expect(state(db, 'system:continuation')).toBeNull();
+		expect(() => parseUpdate({ op: 'test', scope, scan: id, names: ['Example', 'Second'] })).toThrow();
+	});
+
+	test('failed version stays quarantined on rescan, clears on retest and never catches another commit', async () => {
+		const { worker, host, db, selected, report, stages } = queue();
+		const api = host.api;
+		host.api = async (path, ...rest) => {
+			if (path === 'actions/runs/14') return { ...run, conclusion: 'failure' };
+			if (path.includes('/jobs?')) return { jobs: [{ name: 'prepare', run_id: 14, conclusion: 'failure',
+				steps: [{ name: 'Verify upstream sources and preserve farm patches', conclusion: 'failure' }] }] };
+			return api(path, ...rest);
+		};
+		await expect(worker.execute(selected)).rejects.toThrow('Quarantined Example');
+		expect(stages).toEqual(['dispatch']);
+		expect(snapshot(db).extensions!.entries[0].quarantine).toBe(14);
+		expect(snapshot(db).extensions!.entries[1].quarantine).toBeUndefined();
+		expect(state<any>(db, 'system:continuation').remaining[0].name).toBe('Second');
+		report.entries[0].commit = 'e'.repeat(40);
+		await worker.check(scope, id);
+		expect(snapshot(db).extensions!.entries[0].quarantine).toBeUndefined();
+		report.entries[0].commit = target;
+		await worker.check(scope, id);
+		expect(snapshot(db).extensions!.entries[0].quarantine).toBe(14);
+		host.api = api;
+		selected.request.update = { op: 'test', scope, scan: report.id, names: ['Example'] };
+		await worker.execute(selected);
+		expect(snapshot(db).extensions!.entries[0].quarantine).toBeUndefined();
+	});
+
+	test('a failed backup or infrastructure cancellation stops the queue without a revision hold', async () => {
+		for (const failure of ['backup', 'cancelled']) {
+			const { worker, host, db, selected, stages } = queue();
+			if (failure === 'backup') host.readBackup = () => null;
+			else {
+				const api = host.api;
+				host.api = (path, ...rest) => path === 'actions/runs/14' ? Promise.resolve({ ...run, conclusion: 'cancelled' }) : api(path, ...rest);
+			}
+			await expect(worker.execute(selected)).rejects.toThrow();
+			expect(stages).not.toContain('deploy');
+			expect(state(db, 'system:continuation')).toBeNull();
+			expect(snapshot(db).extensions!.entries[0].quarantine).toBeUndefined();
+		}
+	});
+
+	test('changed policy cancels outstanding work and moved upstream commits are skipped', async () => {
+		const { worker, db, selected, report, dispatched } = queue();
+		await worker.execute(selected);
+		db.query("UPDATE deployment_jobs SET status='succeeded' WHERE id=?").run(id);
+		enqueueUpdate(db, config({ revision: 1 }), now());
+		scheduleUpdate(db);
+		expect(state(db, 'system:continuation')).toBeNull();
+		const other = queue();
+		other.selected.request.update = { op: 'scheduled', scope, window: true, revision: 1,
+			remaining: [{ name: report.entries[1].name, commit: 'e'.repeat(40) }] };
+		await other.worker.execute(other.selected);
+		expect(other.dispatched).toEqual([]);
+		expect(dispatched).toHaveLength(1);
+	});
+});

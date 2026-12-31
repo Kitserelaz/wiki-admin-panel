@@ -10,14 +10,16 @@ Both schedules default to **Manual only**. Use **Automatic updates** to choose a
 | --- | --- |
 | Manual only | An operator starts each check and requests tests. |
 | Check only | The worker refreshes the report on schedule. |
-| Check and test | An eligible batch runs in an isolated GitHub Actions workflow. An operator reviews the diff and chooses whether to deploy. |
-| Test and deploy | A passing, eligible batch automatically proceeds through the backup and deployment gates. |
+| Check and test | Each eligible revision runs in an isolated GitHub Actions workflow. An operator reviews the diff and chooses whether to deploy. |
+| Test and deploy | Each passing revision automatically proceeds through the backup and deployment gates. |
 
 Core checks run every six hours beginning when enabled. The worker accepts stable patches on the installed line. It reports newer release lines separately. Extension checks run daily at the configured UTC hour. Scheduled extension builds start only on the selected weekday, within an hour of that check time. A missed window still refreshes the audit. The worker records the schedule in its existing SQLite store and serializes jobs with other deployment and restart operations. It attempts each unchanged automatic plan once per settings revision. Use the history and **Test** controls for deliberate retries.
 
+Each scheduled extension cycle selects exact revisions and processes one at a time. Before each job the worker refreshes the audit and skips revisions that moved, became ineligible or were pinned. A failed preparation or candidate check quarantines that revision and the queue continues. The Review tab links to the failed run. Core holds apply to the exact patch version. Registration failures require a complete catalogue report identifying only the selected extension. Shared catalogue failures, cancellations and unconfirmed backup or activation results stop the cycle for investigation.
+
 Open **All** in the extension inventory to pin an installed revision. A pin blocks automatic and manual selection, including a previously tested candidate. Settings changes also invalidate pending scheduled approvals. The full compatibility audit explains unverified, locally maintained, blocked and coordinated entries. Run **Check extensions** here for a new actionable report. This uses the same isolated service as **Audit Extensions** and validates the result against the live commit.
 
-Manual tests use the latest successful check on the same source commit, up to 24 hours old. Test one selection or all eligible extensions. A successful result links to its diff, workflow and operation log. **Deploy tested commit** expires after 48 hours and requires the same live source and GitHub main. Scheduled deployments use the same checks. A new core or extension deployment supersedes results prepared against the previous commit.
+Manual tests use the latest successful check on the same source commit, up to 24 hours old. Test one extension per job. A successful manual retest clears the hold on that exact revision. A successful result links to its diff, workflow and operation log. **Deploy tested commit** expires after 48 hours and requires the same live source and GitHub main. Scheduled deployments use the same checks. A new core or extension deployment supersedes results prepared against the previous commit.
 
 Before deployment the worker starts `cloudwiki-mariadb-backup.service`, requires a fresh verified AWS restore record for production and beta, and rechecks main, the checkout and settings. Native activation checks services, public endpoints and site statistics for the farm's wikis. Database migrations, major dependency changes and non-patch core versions require operator review outside this path. **Test rollback** tests a new inverse commit for the most recent live updater release. It never rolls back database contents. If activation fails, check native progress, the operation log and main before retrying. A recovered farm may be running the previous revision while main is ahead.
 
@@ -31,7 +33,7 @@ Deploy the agent, worker and panel using the standard deployment commands. Revie
 sudo /opt/bun/bun-linux-x64/bun /usr/local/libexec/cloudwiki-deployment-worker.js --check-system-updates
 ```
 
-After those checks finish, a root operator can use the same command with `--test-eligible-extensions` or `--test-core-patch` in place of `--check-system-updates`. Each of these test modes uses the latest report, honors pins and prepares a GitHub review branch. It never deploys the result, even if unattended deployment is enabled.
+After those checks finish, a root operator can use the same command with `--test-eligible-extensions` or `--test-core-patch` in place of `--check-system-updates`. The extension command selects the first eligible revision. Each of these test modes uses the latest report, honors pins and prepares a GitHub review branch. It never deploys the result, even if unattended deployment is enabled.
 
 The command returns the operation IDs. Follow them under **System updates**. If the agent or worker is offline, inspect `cloudwiki-admin-agent.service` and `cloudwiki-deployment-worker.service`. Interrupted deployments are never replayed blindly. Verify the live revision and backup status before resubmitting.
 

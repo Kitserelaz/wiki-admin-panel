@@ -61,16 +61,20 @@ export function backupTime(marker: any, start: number, now: number) {
 
 class RevisionFailure extends Error {}
 
-function failedRevisionStep(jobs: any[], runId: number) {
-	return jobs.some(item => item.run_id === runId && item.conclusion === 'failure' &&
-		(item.name === 'prepare' || /^Test [a-f0-9]{40} \((online|review)\)$/.test(item.name)) &&
-		item.steps?.some((step: any) => step.conclusion === 'failure' && [
-			'Verify upstream sources and preserve farm patches',
-			'Verify the exact candidate',
-			'Build the PHP runtime and check syntax',
-			'Test ManageWiki, search, import and local repairs on disposable databases',
-			'Check registration and skin rendering'
-		].includes(step.name)));
+export function failedRevisionStep(jobs: any[], runId: number) {
+	return jobs.some(item => {
+		if (item.run_id !== runId || item.conclusion !== 'failure') return false;
+		const step = (name: string, conclusion = 'failure') =>
+			item.steps?.some((s: any) => s.name === name && s.conclusion === conclusion);
+		if (item.name === 'prepare') return step('Verify upstream sources and preserve farm patches');
+		if (!/^Test [a-f0-9]{40} \((online|review)\)$/.test(item.name)) return false;
+		// Registration checks cover the entire farm. A failure elsewhere must
+		// pause the queue instead of quarantining every subsequent revision.
+		if (step('Check registration and skin rendering'))
+			return step('Confirm selected extension registration failure', 'success');
+		return step('Verify the exact candidate') || step('Build the PHP runtime and check syntax')
+			|| step('Test ManageWiki, search, import and local repairs on disposable databases');
+	});
 }
 
 export class UpdateWorker {
