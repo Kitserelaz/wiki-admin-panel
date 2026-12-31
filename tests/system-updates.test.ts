@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { initializeDeployments, job, saveState, state } from '../deploy/deployment-store.ts';
-import { nextDaily, resumeTest, enqueueChecks, enqueueUpdate, getSelection, parseUpdate, policy, scheduleUpdate, snapshot, tested } from '../deploy/update-store.ts';
+import { retryScan, nextDaily, resumeTest, enqueueChecks, enqueueUpdate, getSelection, parseUpdate, policy, scheduleUpdate, snapshot, tested } from '../deploy/update-store.ts';
 import { extensionReport, latestRelease } from '../deploy/update-sources.ts';
 import { backupTime, UpdateWorker, verifyResult, verifyRun, type UpdateHost } from '../deploy/update-worker.ts';
 import { initialPolicy, testLifetime, type Candidate, type Policy, type UpdateRequest } from '../src/lib/system-updates.ts';
@@ -493,5 +493,44 @@ describe('Adaptive automatic updates', () => {
 		await other.worker.execute(other.selected);
 		expect(other.dispatched).toEqual([]);
 		expect(dispatched).toHaveLength(1);
+	});
+});
+
+describe('Scheduled scan retries', () => {
+	test('four bounded delays keep the original queue, window and cycle start', () => {
+		const db = database();
+		enqueueUpdate(db, config({ extensions: 'deploy' }), at);
+		saveState(db, 'system:next:extensions', at + 86400);
+		const original = { op: 'scheduled' as const, scope, revision: 1, window: true, remaining: [{ name: 'Example', commit: target }] };
+		let input: Parameters<typeof retryScan>[1] = original;
+		let time = at;
+		for (const [i, delay] of [0, 60, 300, 900].entries()) {
+			expect(retryScan(db, input, time, time)).toEqual({ due: time + delay, delay, attempt: i + 1 });
+			time += delay;
+			expect(scheduleUpdate(db, time - 1)).toBeUndefined();
+			expect(scheduleUpdate(db, time)).toBe(scope);
+			const next = snapshot(db).jobs[0].request.update;
+			expect(next).toEqual({ ...original, retry: i + 1, cycleStarted: at });
+			if (next?.op !== 'scheduled') throw Error('missing retry');
+			input = next;
+			db.exec("UPDATE deployment_jobs SET status='skipped' WHERE status='queued'");
+			expect(scheduleUpdate(db, time)).toBeUndefined();
+			time += 240;
+		}
+		expect(retryScan(db, input, time, time)).toBeUndefined();
+	});
+	test('a failed audit retries without publication, but a policy change cancels it', async () => {
+		const { worker, stages, db } = fixture();
+		enqueueUpdate(db, config({ extensions: 'deploy' }), now());
+		const current = enqueueUpdate(db, request(check, id), now());
+		current.request.update = { op: 'scheduled', scope, window: true, revision: 1 };
+		worker.check = async () => { throw Error('Host command failed. See operation output.'); };
+		expect(await worker.execute(current)).toMatchObject({ skipped: true });
+		expect(state<any>(db, 'system:retry:extensions').request.retry).toBe(1);
+		expect(stages).toEqual([]);
+		db.exec("UPDATE deployment_jobs SET status='skipped' WHERE status='queued'");
+		enqueueUpdate(db, config({ revision: 1 }), now());
+		expect(scheduleUpdate(db)).toBeUndefined();
+		expect(state(db, 'system:retry:extensions')).toBeNull();
 	});
 });
