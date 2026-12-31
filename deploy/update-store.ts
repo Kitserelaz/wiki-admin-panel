@@ -11,7 +11,33 @@ const componentName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/;
 const now = () => Math.floor(Date.now() / 1000);
 export const policy = (db: Database) => state<Policy>(db, 'system:policy') ?? initialPolicy;
 const next = (db: Database, scope: Scope) => state<number>(db, `system:next:${scope}`);
-export const scan = <T extends CoreScan | ExtensionScan>(db: Database, scope: Scope) => state<T>(db, `system:scan:${scope}`);
+// Keep operator pins independent from failed upstream versions. An explicit
+// successful retest clears only the revision that was actually retested.
+export function quarantine(db: Database, scope: Scope, name: string, revision: string, runId: number | null) {
+	saveState(db, `system:quarantine:${scope}:${name}:${revision}`, runId);
+}
+export function scan<T extends CoreScan | ExtensionScan>(db: Database, scope: Scope) {
+	const report = state<T>(db, `system:scan:${scope}`);
+	if (!report) return null;
+	const lookup = (name: string, revision: string) => state<number>(db, `system:quarantine:${scope}:${name}:${revision}`);
+	if ('entries' in report) {
+		for (const row of report.entries) {
+			if (!row.commit || row.disposition !== 'update available') continue;
+			const run = lookup(row.name, row.commit);
+			if (run) row.quarantine = run;
+		}
+	} else if (report.installed !== report.available) {
+		const run = lookup('MediaWiki', report.available);
+		if (run) report.quarantine = run;
+	}
+	return report;
+}
+
+type Scheduled = Extract<WorkerRequest, { op: 'scheduled' }>;
+export function continueUpdates(db: Database, request: Scheduled, remaining: Scheduled['remaining']) {
+	if (request.scope !== 'extensions' || !remaining?.length || request.revision !== policy(db).revision) return;
+	saveState(db, 'system:continuation', { ...request, remaining });
+}
 export const currentUpdate = (db: Database) => state<Candidate>(db, 'system:current');
 function valid(value: unknown, message: string, status = 400): asserts value {
 	if (!value) throw new DeploymentError(status, message);
@@ -38,7 +64,7 @@ export function parseUpdate(input: UpdateRequest): UpdateRequest {
 		if (input.op === 'check') return { op: input.op, scope: input.scope };
 		valid(validId(input.scan), 'Invalid report ID');
 		const selected = names(input.names);
-		valid(input.scope === 'extensions' ? selected.length : !selected.length, 'Select eligible extensions');
+		valid(input.scope === 'extensions' ? selected.length === 1 : !selected.length, 'Select one eligible extension');
 		return { op: input.op, scope: input.scope, scan: input.scan, names: selected };
 	}
 	valid((input.op === 'install' || input.op === 'revert') && validId(input.candidate), 'Unsupported update action');
@@ -56,10 +82,10 @@ export function getSelection(db: Database, request: Extract<WorkerRequest, { op:
 	const pins = policy(db).pins;
 	const extensions = request.names.map(name => {
 		const row = report.entries.find(item => item.name === name);
-		valid(row && eligible(row, pins) && row.commit && row.ref, name + ' is pinned or ineligible. Check again.', 409);
+		valid(row && eligible({ ...row, quarantine: undefined }, pins) && row.commit && row.ref, name + ' is pinned or ineligible. Check again.', 409);
 		return { name, ref: row.ref, commit: row.commit };
 	});
-	valid(request.scope === 'extensions' && extensions.length, 'No eligible updates', 409);
+	valid(request.scope === 'extensions' && extensions.length === 1, 'No eligible updates', 409);
 	return { kind: 'extensions' as const, base: report.base, extensions };
 }
 
@@ -69,6 +95,7 @@ export function tested(db: Database, id: string, time: number) {
 	valid(item?.action === 'system_update' && item.status === 'succeeded' && candidate?.operation === id
 		&& !candidate.review && time >= candidate.tested && time - candidate.tested <= testLifetime,
 		'This test has expired, failed or requires manual review', 409);
+	valid(candidate.kind !== 'extensions' || candidate.names.length === 1, 'Test extensions individually', 409);
 	valid(!candidate.names.some(name => policy(db).pins.includes(name)), 'A selected extension is pinned', 409);
 	return candidate;
 }
@@ -92,7 +119,7 @@ export function enqueueChecks(db: Database, time = now(), testScope?: Scope) {
 			valid(report, 'Check the selected target first', 409);
 			const pins = policy(db).pins;
 			const names = 'entries' in report
-				? report.entries.filter(row => eligible(row, pins)).map(row => row.name).sort()
+				? report.entries.filter(row => eligible(row, pins)).map(row => row.name).sort().slice(0, 1)
 				: [];
 			const update = parseUpdate({ op: 'test', scope: testScope, scan: report.id, names });
 			valid(update.op === 'test', 'A test request is required');
@@ -182,6 +209,8 @@ export function scheduleUpdate(db: Database, time = now()) {
 	return db.transaction(() => {
 		const settings = policy(db);
 		if (state(db, 'deployment:maintenance') || db.query("SELECT 1 FROM deployment_jobs WHERE status IN ('queued','running')").get()) return;
+		const pending = state<Scheduled>(db, 'system:continuation');
+		if (pending && pending.revision !== settings.revision) saveState(db, 'system:continuation', null);
 		for (const scope of scopes) {
 			const due = next(db, scope);
 			if (settings[scope] === 'off' || !due || due > time) continue;
@@ -189,6 +218,11 @@ export function scheduleUpdate(db: Database, time = now()) {
 			insert(db, randomUUID(), 'system:updates', { op: 'scheduled', scope, revision: settings.revision, window }, time);
 			saveState(db, 'system:next:' + scope, scope === 'core' ? time + 21600 : nextDaily(settings.hour, time));
 			return scope;
+		}
+		if (pending?.revision === settings.revision && pending.remaining?.length) {
+			insert(db, randomUUID(), 'system:updates', pending, time);
+			saveState(db, 'system:continuation', null);
+			return 'extensions';
 		}
 	}).immediate();
 }

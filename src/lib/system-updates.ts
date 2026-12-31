@@ -12,10 +12,10 @@ export type Policy = Record<Scope, Mode> & { weekday: number; hour: number; pins
 export const initialPolicy: Policy = { core: 'off', extensions: 'off', weekday: 1, hour: 6, pins: [], revision: 0 };
 
 type Scan = { id: string; base: string; checked: number; installed: string };
-export type CoreScan = Scan & { available: string; latestLine?: string };
+export type CoreScan = Scan & { available: string; quarantine?: number; latestLine?: string };
 export type Component = {
 	name: string; version?: string; installed?: string; channel?: string; ref?: string; commit?: string;
-	disposition: AuditDisposition; reason: string; hold?: string; repository?: string; patched: boolean;
+	disposition: AuditDisposition; reason: string; hold?: string; quarantine?: number; repository?: string; patched: boolean;
 };
 export type ExtensionScan = Scan & { entries: Component[]; diagnostics: string[] };
 export type UpdateRequest =
@@ -23,7 +23,7 @@ export type UpdateRequest =
 	| { op: 'test'; scope: Scope; scan: string; names: string[] }
 	| { op: 'install' | 'revert'; candidate: string }
 	| { op: 'policy'; policy: Policy };
-export type WorkerRequest = UpdateRequest | { op: 'scheduled'; scope: Scope; revision: number; window: boolean };
+export type WorkerRequest = UpdateRequest | { op: 'scheduled'; scope: Scope; revision: number; window: boolean; remaining?: { name: string; commit: string }[] };
 export type Candidate = {
 	operation: string; base: string; kind: Scope | 'revert'; commit: string; planHash: string;
 	runId: number; review: boolean; names: string[]; version?: string; tested: number;
@@ -41,7 +41,7 @@ export type UpdateSnapshot = {
 export const testLifetime = 48 * 3600;
 export const scanLifetime = 24 * 3600;
 export function eligible(entry: Component, pins: string[]) {
-	return entry.disposition === 'update available' && !entry.hold && !pins.includes(entry.name);
+	return entry.disposition === 'update available' && !entry.hold && !entry.quarantine && !pins.includes(entry.name);
 }
 export function updateTitle(request: WorkerRequest) {
 	switch (request.op) {

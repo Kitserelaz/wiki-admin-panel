@@ -14,7 +14,7 @@
 	let entries = $derived(extensions?.entries ?? []);
 	let pins = $derived(settings.pins);
 	let ready = $derived(entries.filter(row => eligible(row, pins)));
-	let held = $derived(entries.filter(row => row.hold || ['blocked', 'unverified', 'source missing'].includes(row.disposition)));
+	let held = $derived(entries.filter(row => row.hold || row.quarantine || ['blocked', 'unverified', 'source missing'].includes(row.disposition)));
 	let active = $derived(snapshot?.jobs.find(job => job.status === 'running' || job.status === 'queued'));
 	let failure = $state('');
 	let submitting = $state(false);
@@ -24,7 +24,6 @@
 	let busy = $derived(offline || !!active || submitting);
 	let canTest = $derived(!busy && snapshot?.githubConfigured);
 	let now = $state(Math.floor(Date.now() / 1000));
-	let selected = $state<string[]>([]);
 	let filter = $state<'eligible' | 'review' | 'pinned' | 'all'>('eligible');
 	let query = $state('');
 	let page = $state(0);
@@ -38,7 +37,7 @@
 	const short = (sha?: string) => sha?.slice(0, 10) || '—';
 	const fresh = (report?: { base: string; checked: number } | null) =>
 		!!report && report.base === snapshot?.source && now - report.checked <= scanLifetime;
-	const selectable = (row: Component) => eligible(row, pins) && fresh(extensions);
+	const selectable = (row: Component) => eligible({ ...row, quarantine: undefined }, pins) && fresh(extensions);
 	const title = (candidate: Candidate) => candidate.kind === 'core' ? 'MediaWiki ' + candidate.version :
 		candidate.kind === 'revert' ? 'Code rollback' : candidate.names.join(', ');
 	const phase = (job: SystemJob) => String(job.detail?.phase || job.status);
@@ -59,9 +58,8 @@
 		try {
 			const report = await readApi<UpdateSnapshot>(endpoint, signal ?? AbortSignal.timeout(8000));
 			if (signal?.aborted || token !== updateToken) return;
-			if (extensions?.id !== report.extensions?.id) { selected = []; page = 0; }
+			if (extensions?.id !== report.extensions?.id) { page = 0; }
 			snapshot = report;
-			selected = selected.filter(name => ready.some(row => row.name === name));
 			if (page * limit >= filtered.length) page = 0;
 			failure = '';
 			now = Math.floor(Date.now() / 1000);
@@ -128,7 +126,6 @@
 			if (!response.ok) throw new Error(result.message || 'Operation could not be submitted');
 			dialog.close();
 			flash = result.result || '';
-			if (update.op === 'test') selected = [];
 			await refresh();
 		} catch (cause) { error = cause instanceof Error ? cause.message : 'Could not confirm the request. Retry with the same operation ID.'; }
 		finally { submitting = false; }
@@ -174,6 +171,7 @@
 			{#if core}
 				<strong>{core.installed}</strong>
 				{#if !fresh(core)}<span class="status warn">Recheck required</span>
+				{:else if core.quarantine}<a class="status warn" href={github + '/actions/runs/' + core.quarantine}>{core.available} quarantined</a>
 				{:else if core.installed !== core.available}<span class="status good">→ {core.available} available</span>
 				{:else}<span class="status good">Up to date</span>{/if}
 			{:else}<strong>Not checked</strong>{/if}
@@ -185,7 +183,7 @@
 		<footer>
 			<button onclick={() => check('core')} disabled={busy}>Check core</button>
 			{#if core && core.installed !== core.available}
-				<button class="primary" disabled={!canTest || !fresh(core)} onclick={() => test('core')}>Test {core.available}</button>
+				<button class="primary" disabled={!canTest || !fresh(core)} onclick={() => test('core')}>{core.quarantine ? 'Retest' : 'Test'} {core.available}</button>
 			{/if}
 		</footer>
 	</section>
@@ -203,7 +201,7 @@
 		{#if snapshot?.next.extensions}<p>Next check · {time(snapshot.next.extensions)}</p>{/if}
 		<footer>
 			<button onclick={() => check('extensions')} disabled={busy}>Check extensions</button>
-			{#if ready.length}<button class="primary" disabled={!canTest || !fresh(extensions)} onclick={() => test('extensions', ready.map(row => row.name))}>Test all eligible</button>{/if}
+			{#if ready.length}<small>Automatic updates run one extension at a time.</small>{/if}
 			<a href="/audit-extensions">Full audit →</a>
 		</footer>
 	</section>
@@ -211,7 +209,7 @@
 
 {#if extensions}
 	<section class="inventory">
-		<header><h2>Extension inventory</h2><button disabled={!canTest || !selected.length || !fresh(extensions)} onclick={() => test('extensions', selected)}>Test selected ({selected.length})</button></header>
+		<header><h2>Extension inventory</h2></header>
 		{#if extensions.diagnostics.length}<div class="notice">{extensions.diagnostics.join(' ')}</div>{/if}
 		<div class="controls">
 			<div class="filters">
@@ -229,13 +227,14 @@
 				<tbody>
 					{#each filtered.slice(page * limit, (page + 1) * limit) as row}
 						<tr>
-							<td><label class="pick"><input type="checkbox" bind:group={selected} value={row.name} disabled={!selectable(row)} />{row.name}</label>
+							<td><strong>{row.name}</strong>
+								{#if selectable(row)}<button disabled={!canTest} onclick={() => test('extensions', [row.name])}>{row.quarantine ? 'Retest' : 'Test'}</button>{/if}
 								{#if row.patched}<small>Local patches</small>{/if}</td>
 							<td data-label="Installed">{row.version || row.channel || '—'}<small><code>{short(row.installed)}</code></small></td>
 							<td data-label="Upstream">{#if row.repository}<a href={row.repository} target="_blank" rel="noreferrer">{row.ref || 'Source'} ↗</a>{:else}{row.ref || '—'}{/if}
 								<small><code>{short(row.commit)}</code></small></td>
-							<td><span class="status" class:good={eligible(row, pins)} class:warn={held.includes(row)}>{row.hold ? 'Review required' : row.disposition}</span>
-								{#if row.hold || held.includes(row)}<small>{row.hold || row.reason}</small>{/if}</td>
+							<td><span class="status" class:good={eligible(row, pins)} class:warn={held.includes(row)}>{row.quarantine ? 'Quarantined' : row.hold ? 'Review required' : row.disposition}</span>
+								{#if row.quarantine}<small><a href={github + '/actions/runs/' + row.quarantine}>Failed revision</a> · A successful retest clears this hold.</small>{:else if row.hold || held.includes(row)}<small>{row.hold || row.reason}</small>{/if}</td>
 							<td><button aria-label={(pins.includes(row.name) ? 'Unpin ' : 'Pin ') + row.name} disabled={submitting || !!failure || !/^[A-Za-z0-9][\w-]{0,99}$/.test(row.name)} onclick={() => togglePin(row.name)}>{pins.includes(row.name) ? 'Unpin' : 'Pin'}</button></td>
 						</tr>
 					{/each}
@@ -284,7 +283,7 @@
 			<div class="actions">
 				{#if candidate}
 					<a href="{github}/compare/{candidate.base}...{candidate.commit}" target="_blank" rel="noreferrer">Diff ↗</a>
-					{#if item.status === 'succeeded' && !candidate.review && snapshot?.source === candidate.base && now - candidate.tested <= testLifetime && !candidate.names.some(name => pins.includes(name))}
+					{#if item.status === 'succeeded' && !candidate.review && candidate.names.length <= 1 && snapshot?.source === candidate.base && now - candidate.tested <= testLifetime && !candidate.names.some(name => pins.includes(name))}
 						<button class="primary" disabled={!canTest || !snapshot?.updateConfigReady} onclick={() => deploy(candidate)}>Deploy tested commit</button>
 					{/if}
 				{/if}
@@ -301,7 +300,7 @@
 <dialog bind:this={dialog} aria-labelledby="update-heading" oncancel={event => { if (submitting) event.preventDefault(); }}>
 	<h2 id="update-heading">{heading}</h2>
 	{#if editing}
-		<p>Core checks run every six hours. Extension checks run daily. The selected day controls weekly extension testing and deployment.</p>
+		<p>Core checks run every six hours. Extension checks run daily. The selected day starts the weekly queue. Each extension gets its own build and deployment. Failed revisions appear under Review until a successful retest or a newer revision.</p>
 		<div class="settings">
 			<label>MediaWiki core<select bind:value={draft.core}>{#each modes as mode}<option value={mode}>{modeNames[mode]}</option>{/each}</select></label>
 			<label>Extensions<select bind:value={draft.extensions}>{#each modes as mode}<option value={mode}>{modeNames[mode]}</option>{/each}</select></label>

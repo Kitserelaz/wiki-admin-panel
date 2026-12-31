@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import type { Database } from 'bun:sqlite';
 import { auditSnapshot, auditUnit } from './extension-audit.ts';
 import { job, state, saveState } from './deployment-store.ts';
-import { currentUpdate, getSelection, policy, tested } from './update-store.ts';
+import { continueUpdates, currentUpdate, getSelection, policy, quarantine, scan, tested } from './update-store.ts';
 import { checkCore, extensionReport, sha, type Targets } from './update-sources.ts';
 import type { DeploymentJob, DeploymentSummary } from '../src/lib/deployments.ts';
 import { eligible, type Candidate, type CoreScan, type ExtensionScan, type Scope, type WorkerRequest } from '../src/lib/system-updates.ts';
@@ -57,6 +57,20 @@ export function backupTime(marker: any, start: number, now: number) {
 		ensure(Number.isSafeInteger(item?.size) && item.size > 0 && /^[a-f0-9]{64}$/.test(item.sha256), 'Missing backup verification for ' + key);
 	}
 	return marker.created as number;
+}
+
+class RevisionFailure extends Error {}
+
+function failedRevisionStep(jobs: any[], runId: number) {
+	return jobs.some(item => item.run_id === runId && item.conclusion === 'failure' &&
+		(item.name === 'prepare' || /^Test [a-f0-9]{40} \((online|review)\)$/.test(item.name)) &&
+		item.steps?.some((step: any) => step.conclusion === 'failure' && [
+			'Verify upstream sources and preserve farm patches',
+			'Verify the exact candidate',
+			'Build the PHP runtime and check syntax',
+			'Test ManageWiki, search, import and local repairs on disposable databases',
+			'Check registration and skin rendering'
+		].includes(step.name)));
 }
 
 export class UpdateWorker {
@@ -133,6 +147,7 @@ export class UpdateWorker {
 	}
 
 	async prepare(plan: Plan, id: string) {
+		ensure(plan.kind !== 'extensions' || plan.extensions.length === 1, 'Update one extension at a time');
 		await this.verifyMain(plan.base);
 		const raw = JSON.stringify(plan);
 		ensure(Buffer.byteLength(raw) <= 60000, 'Select a smaller batch');
@@ -160,8 +175,18 @@ export class UpdateWorker {
 		while (Date.now() < deadline && !this.host.stopping()) {
 			const { run, phase } = await this.observe(runId, id, plan.base);
 			if (run.status === 'completed') {
+				const target = plan.kind === 'core' ? { name: 'MediaWiki', revision: plan.version }
+					: plan.kind === 'extensions' ? { name: plan.extensions[0].name, revision: plan.extensions[0].commit } : null;
+				if (target && plan.kind !== 'revert' && run.conclusion === 'failure') {
+					const { jobs } = await this.host.api(`actions/runs/${runId}/jobs?filter=latest&per_page=100`);
+					if (failedRevisionStep(jobs, runId)) {
+						quarantine(this.db, plan.kind, target.name, target.revision, runId);
+						throw new RevisionFailure(`Quarantined ${target.name} ${target.revision}. Review workflow ${runId}.`);
+					}
+				}
 				ensure(run.conclusion === 'success', `Update testing ended with ${run.conclusion}. Review the workflow log. Production is unchanged.`);
 				const checked = await this.result(expected);
+				if (target && plan.kind !== 'revert') quarantine(this.db, plan.kind, target.name, target.revision, null);
 				const candidate: Candidate = { ...expected, ...checked, tested: seconds(),
 					names: plan.kind === 'extensions' ? plan.extensions.map(change => change.name) : [],
 					version: plan.kind === 'core' ? plan.version : undefined };
@@ -217,6 +242,7 @@ export class UpdateWorker {
 		ensure(request && current.application === 'mediawiki', 'Missing update request');
 		if (request.op === 'install') return this.activate(tested(this.db, request.candidate, seconds()), id, request);
 		let plan: Plan;
+		let remaining: { name: string; commit: string }[] = [];
 		if (request.op === 'revert') {
 			const active = currentUpdate(this.db);
 			ensure(active?.operation === request.candidate && active.kind !== 'revert', 'The last update has changed');
@@ -225,24 +251,49 @@ export class UpdateWorker {
 		else {
 			ensure(request.op === 'check' || request.op === 'scheduled', 'Invalid worker operation');
 			if (request.op === 'scheduled' && request.revision !== policy(this.db).revision) return { message: 'Settings changed', skipped: true };
-			const report = await this.check(request.scope, id);
+			const checked = await this.check(request.scope, id);
+			const report = scan(this.db, request.scope);
+			ensure(report && report.id === checked.id, 'Update scan was superseded');
 			const settings = policy(this.db);
-			const names = 'entries' in report ? report.entries.filter(item => eligible(item, settings.pins)).map(item => item.name).sort() : [];
+			const queue = request.op === 'scheduled' ? request.remaining : undefined;
+			const eligibleRows = 'entries' in report ? report.entries.filter(item => eligible(item, settings.pins) && item.commit)
+				.map(item => ({ name: item.name, commit: item.commit! })).sort((a, b) => a.name.localeCompare(b.name)) : [];
+			const choices = queue ? queue.filter(next => eligibleRows.some(row => row.name === next.name && row.commit === next.commit)) : eligibleRows;
+			const names = choices.slice(0, 1).map(row => row.name);
+			remaining = choices.slice(1);
 			const available = 'entries' in report ? !!names.length : report.installed !== report.available;
-			const message = 'entries' in report ? `${report.entries.length} extensions checked, ${names.length} eligible` :
+			const message = 'entries' in report ? `${report.entries.length} extensions checked, ${choices.length} eligible` :
 				available ? 'MediaWiki ' + report.available + ' is available' : `MediaWiki ${report.installed} is current on this release line`;
 			this.phase(id, message);
+			if ('available' in report && report.quarantine) return { message: 'Core version quarantined. See workflow ' + report.quarantine };
 			if (request.op === 'check' || !available || settings.revision !== request.revision
 				|| !['test', 'deploy'].includes(settings[request.scope]) || !request.window) return { message };
 			plan = getSelection(this.db, { op: 'test', scope: request.scope, scan: report.id, names }, seconds());
+			if (names.length) this.phase(id, `Updating ${names[0]} individually, ${remaining.length} remaining`);
 			const key = 'system:attempt:' + request.scope;
 			const fingerprint = digest(JSON.stringify([request.revision, plan]));
-			if (state(this.db, key) === fingerprint) return { message: 'Already tested or attempted. Inspect history to retry manually.', skipped: true };
+			if (state(this.db, key) === fingerprint) {
+				continueUpdates(this.db, request, remaining);
+				return { message: 'Already tested or attempted. Inspect history to retry manually.', skipped: true };
+			}
 			saveState(this.db, key, fingerprint);
 		}
-		const candidate = await this.prepare(plan, id);
-		if (request.op === 'scheduled' && policy(this.db)[request.scope] === 'deploy' && !candidate.review)
-			return this.activate(candidate, id, request);
+		let candidate: Candidate;
+		try {
+			candidate = await this.prepare(plan, id);
+		} catch (error) {
+			if (request.op === 'scheduled' && error instanceof RevisionFailure) continueUpdates(this.db, request, remaining);
+			throw error;
+		}
+		if (request.op === 'scheduled') {
+			// Never continue automatically after uncertain publication, backup or live health failures.
+			if (policy(this.db)[request.scope] === 'deploy' && !candidate.review) {
+				const result = await this.activate(candidate, id, request);
+				continueUpdates(this.db, request, remaining);
+				return result;
+			}
+			continueUpdates(this.db, request, remaining);
+		}
 		return { message: candidate.review ? 'Tests passed. Review maintenance or dependency changes in GitHub.' : 'Tests passed. Ready to deploy.', candidate };
 	}
 }
