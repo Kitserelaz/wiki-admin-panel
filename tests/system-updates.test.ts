@@ -369,6 +369,59 @@ describe('Adaptive automatic updates', () => {
 		expect(() => parseUpdate({ op: 'test', scope, scan: id, names: ['Example', 'Second'] })).toThrow();
 	});
 
+	test('scheduled cycles reuse only the verified receipt for their own UTC hour', async () => {
+		for (const scenario of ['same', 'expired', 'other', 'replaced']) {
+			const { db, selected, worker, stages, host } = queue();
+			const window = Math.floor(selected.created / 3600);
+			const created = now() - (scenario === 'expired' ? 1900 : 60);
+			saveState(db, 'system:window-backup', { window: scenario === 'other' ? window - 1 : window, created });
+			if (scenario !== 'other') host.readBackup = () => marker(scenario === 'replaced' ? created + 1 : created);
+			if (scenario === 'expired' || scenario === 'replaced') {
+				await expect(worker.execute(selected)).rejects.toThrow();
+				expect(stages).toEqual(['dispatch', 'inspect']);
+			} else {
+				await worker.execute(selected);
+				expect(stages.includes('backup')).toBe(scenario === 'other');
+				expect(stages.at(-1)).toBe('deploy');
+			}
+		}
+	});
+
+	test('a new integration failure after light probes reopens subdivision with the failed gate', async () => {
+		const { worker, host, selected, report, stages } = queue();
+		report.entries.push({ ...report.entries[0], name: 'Third', commit: 'e'.repeat(40) });
+		const api = host.api;
+		const modes: string[] = [];
+		let operation = id, failure = '', verify = false;
+		host.api = async (path, method, body: any) => {
+			if (method === 'POST') {
+				const { mode, plan } = body.inputs;
+				operation = body.inputs.operation;
+				modes.push(mode);
+				verify = JSON.parse(plan).kind === 'verify';
+				failure = plan.includes('Example') ? 'prepare' :
+					plan.includes('Third') && mode !== 'probe' ? 'integration' : '';
+				if (mode !== 'auto') return { workflow_run_id: 14 };
+			}
+			if (path === 'actions/runs/14') return { ...run, display_title: 'System update ' + operation,
+				conclusion: failure ? 'failure' : 'success' };
+			if (path.includes('/jobs?')) {
+				if (verify) return { jobs: [jobs[0], { ...jobs[1], name: 'Test ' + target + ' (verify)' }] };
+				if (failure === 'prepare') return { jobs: [{ ...jobs[0], conclusion: 'failure', steps: [
+					{ name: 'Verify upstream sources and preserve farm patches', conclusion: 'failure' },
+					{ name: 'Confirm revision preparation failure', conclusion: 'success' }] }] };
+				if (failure) return { jobs: [{ ...jobs[1], conclusion: 'failure', steps: [
+					{ name: 'Test ManageWiki, search, import and local repairs on disposable databases', conclusion: 'failure' }] }] };
+			}
+			return api(path, method, body);
+		};
+		await worker.execute(selected);
+		expect(modes).toContain('probe');
+		expect(modes.slice(-5)).toEqual(['auto', 'full-probe', 'integration', 'integration', 'auto']);
+		expect(stages.filter(s => s === 'backup')).toHaveLength(1);
+		expect(stages.at(-1)).toBe('deploy');
+	});
+
 	test('failed version stays quarantined on rescan, clears on retest and never catches another commit', async () => {
 		const { worker, host, db, selected, report, stages } = queue();
 		const api = host.api;

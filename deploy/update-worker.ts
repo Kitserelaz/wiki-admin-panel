@@ -62,8 +62,19 @@ export function backupTime(marker: any, start: number, now: number) {
 
 type ExtensionPlan = Extract<Plan, { kind: 'extensions' }>;
 type Scheduled = Extract<WorkerRequest, { op: 'scheduled' }>;
+type Diagnostic = 'probe' | 'integration' | 'catalogue' | 'full-probe';
+const integrationStep = 'Test ManageWiki, search, import and local repairs on disposable databases';
+function diagnosticFor(jobs: any[], runId: number): Diagnostic {
+	const failed = jobs.filter(j => j.run_id === runId && j.conclusion === 'failure')
+		.flatMap(j => j.steps ?? []).filter(step => step.conclusion === 'failure').map(step => step.name);
+	if (failed.includes(integrationStep)) return 'integration';
+	if (failed.includes('Check registration and skin rendering')) return 'catalogue';
+	if (failed.includes('Validate checkout and farm tests')) return 'full-probe';
+	return 'probe';
+}
+
 class RevisionFailure extends Error {
-	constructor(readonly outcome: Outcome, readonly baselineRequired = false) {
+	constructor(readonly outcome: Outcome, readonly baselineRequired = false, readonly diagnostic: Diagnostic = 'probe') {
 		super(`Selection ${outcome.verdict} in workflow ${outcome.runId}.`);
 	}
 }
@@ -79,9 +90,9 @@ export function failedRevisionStep(jobs: any[], runId: number) {
 		// Registration checks cover the entire farm. A failure elsewhere must
 		// pause the queue instead of quarantining every subsequent revision.
 		if (step('Check registration and skin rendering'))
-			return step('Confirm selected extension registration failure', 'success');
+			return step('Confirm selected extension registration failure', 'success') || step('Confirm skin rendering failure', 'success');
 		return step('Validate checkout and farm tests') || step('Check PHP syntax')
-			|| step('Test ManageWiki, search, import and local repairs on disposable databases');
+			|| step(integrationStep);
 	});
 }
 
@@ -158,8 +169,8 @@ export class UpdateWorker {
 		return verifyResult(run, jobs.jobs, source, expected);
 	}
 
-	private async workflowRun(plan: Plan | { kind: 'verify'; base: string }, id: string, mode: 'release' | 'auto' | 'probe') {
-		const operation = mode === 'probe' ? randomUUID() : id;
+	private async workflowRun(plan: Plan | { kind: 'verify'; base: string }, id: string, mode: 'release' | 'auto' | Diagnostic) {
+		const operation = mode === 'auto' || mode === 'release' ? id : randomUUID();
 		await this.verifyMain(plan.base);
 		const raw = JSON.stringify(plan);
 		ensure(Buffer.byteLength(raw) <= 60000, 'Select a smaller batch');
@@ -192,7 +203,7 @@ export class UpdateWorker {
 				if (run.conclusion === 'failure' && failedRevisionStep(jobs, runId)) {
 					const baselineRequired = jobs.some((j: any) => j.run_id === runId && j.conclusion === 'failure'
 						&& j.name !== 'prepare' && !j.steps?.some((step: any) => step.name === 'Confirm selected extension registration failure' && step.conclusion === 'success'));
-					throw new RevisionFailure({ verdict: 'failed', runId }, baselineRequired);
+					throw new RevisionFailure({ verdict: 'failed', runId }, baselineRequired, baselineRequired ? diagnosticFor(jobs, runId) : 'probe');
 				}
 				ensure(run.conclusion === 'success', `Workflow ${runId} ended with ${run.conclusion}. Check shared infrastructure. Production is unchanged.`);
 				const passed: string[] = jobs.filter((j: any) => j.conclusion === 'success' && j.run_id === runId).map((j: any) => j.name);
@@ -241,36 +252,44 @@ export class UpdateWorker {
 			if (error.baselineRequired && !baselinePassed) {
 				allowed();
 				this.phase(id, 'Checking the unchanged farm before attributing a test failure');
-				await this.workflowRun({ kind: 'verify', base: plan.base }, id, 'probe');
+				await this.workflowRun({ kind: 'verify', base: plan.base }, id, 'full-probe');
 				baselinePassed = true;
 			}
 			allowed();
 			return error.outcome;
 		};
-		let initial: Outcome;
-		allowed();
-		try {
-			return await this.prepare(plan, id, 'auto');
-		} catch (error) {
-			initial = await rejection(error);
-		}
-		const survivors = await adaptiveSelection(plan.extensions, initial, async extensions => {
+		let selection = plan.extensions;
+		// A final-only failure starts another round with that gate enabled.
+		// Every round must remove at least one revision, even for conflicts.
+		while (selection.length) {
 			allowed();
-			this.phase(id, 'Checking subgroup of ' + extensions.length + ' · ' + extensions.map(e => e.name).join(', '));
+			let initial: Outcome;
+			let diagnostic: Diagnostic;
 			try {
-				const { runId } = await this.workflowRun({ ...plan, extensions }, id, 'probe');
-				return { verdict: 'pass', runId };
-			} catch (error) { return rejection(error); }
-		}, (item, hold) => {
-			if (hold.reason === 'failed') quarantine(this.db, 'extensions', item.name, item.commit, hold.runId);
-			held.push(hold);
-			this.host.detail(id, { held });
-			this.phase(id, `Held ${item.name} (${hold.reason}) · workflow ${hold.runId}`);
-		});
-		if (!survivors.length) return null;
-		allowed();
-		this.phase(id, `Final validation of ${survivors.length} extensions together`);
-		return this.prepare({ ...plan, extensions: survivors }, id, 'auto');
+				return await this.prepare({ ...plan, extensions: selection }, id, 'auto');
+			} catch (error) {
+				if (!(error instanceof RevisionFailure)) throw error;
+				initial = await rejection(error);
+				diagnostic = error.diagnostic;
+			}
+			const survivors = await adaptiveSelection(selection, initial, async extensions => {
+				allowed();
+				this.phase(id, 'Checking subgroup of ' + extensions.length + ' · ' + extensions.map(e => e.name).join(', '));
+				try {
+					const { runId } = await this.workflowRun({ ...plan, extensions }, id, diagnostic);
+					return { verdict: 'pass', runId };
+				} catch (error) { return rejection(error); }
+			}, (item, hold) => {
+				if (hold.reason === 'failed') quarantine(this.db, 'extensions', item.name, item.commit, hold.runId);
+				held.push(hold);
+				this.host.detail(id, { held });
+				this.phase(id, `Held ${item.name} (${hold.reason}) · workflow ${hold.runId}`);
+			});
+			ensure(survivors.length < selection.length, 'No progress isolating the rejected selection');
+			selection = survivors;
+			if (selection.length) this.phase(id, 'Final validation of ' + selection.length + ' extensions together');
+		}
+		return null;
 	}
 
 	async activate(candidate: Candidate, id: string, request: WorkerRequest) {
@@ -292,10 +311,22 @@ export class UpdateWorker {
 			'Native file checks did not confirm the tested revision');
 		this.host.log(id, `Checked ${inspection.paths} paths. Preserving ${inspection.preserved} unrelated edits.\n`);
 		allowed();
-		this.phase(id, 'Backing up MariaDB to AWS and verifying a restore');
-		const started = seconds();
-		await this.host.run(['systemctl', 'start', 'cloudwiki-mariadb-backup.service'], { timeout: 125 * 60000, id });
-		const backup = backupTime(this.host.readBackup(), started, seconds());
+		const current = job(this.db, id);
+		const window = request.op === 'scheduled' && request.window && current
+			? Math.floor((current.started ?? current.created) / 3600) : null;
+		const receipt = state<{ window: number; created: number }>(this.db, 'system:window-backup');
+		let backup: number;
+		if (window !== null && receipt?.window === window) {
+			this.phase(id, 'Verifying the AWS backup from this update window');
+			backup = backupTime(this.host.readBackup(), receipt.created, seconds());
+			ensure(backup === receipt.created, 'The backup changed during this window. Check the restore record.');
+		} else {
+			this.phase(id, 'Backing up MariaDB to AWS and verifying a restore');
+			const started = seconds();
+			await this.host.run(['systemctl', 'start', 'cloudwiki-mariadb-backup.service'], { timeout: 125 * 60000, id });
+			backup = backupTime(this.host.readBackup(), started, seconds());
+			if (window !== null) saveState(this.db, 'system:window-backup', { window, created: backup });
+		}
 		saveState(this.db, 'system:backup', backup);
 		await this.verifyMain(candidate.base, true);
 		allowed();
